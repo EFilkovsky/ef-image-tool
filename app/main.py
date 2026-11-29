@@ -25,7 +25,7 @@ import converter as cv
 from converter import Settings
 
 APP_NAME = "EF Image Tool"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DONATE_URL = "https://paypal.me/filkove"
 SITE_URL = "https://www.eyalf.com/"
 GOLD = "#AE9A64"

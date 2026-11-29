@@ -1,6 +1,6 @@
 ; EF Image Tool - Inno Setup installer script
 #define AppName "EF Image Tool"
-#define AppVersion "1.0.0"
+#define AppVersion "1.0.1"
 #define AppExe "EF Image Tool.exe"
 #define Verb "EFImageTool"
 

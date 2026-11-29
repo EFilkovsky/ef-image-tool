@@ -1,6 +1,6 @@
 # EF Image Tool
 
-Current version: **1.0.0**
+Current version: **1.0.1**
 
 Free Windows desktop app by Eyal Filkovsky ([eyalf.com](https://www.eyalf.com/)) that converts images between formats and resizes them in batches. Opens JPG, PNG, BMP, GIF, WebP, TIFF, ICO, HEIC/HEIF, AVIF, and most camera RAW formats. Saves as JPG, PNG, BMP, GIF, WebP, TIFF, or ICO. Resizing always keeps proportions.
 
