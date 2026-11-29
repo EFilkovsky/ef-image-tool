@@ -1,0 +1,10 @@
+# Runtime (pinned to the versions used for the 1.0.0 Windows build)
+PySide6-Essentials==6.8.3
+shiboken6==6.8.3
+Pillow==13.0.0
+pillow-heif==1.8.1
+rawpy==0.28.0
+numpy==2.2.6
+# Build
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
