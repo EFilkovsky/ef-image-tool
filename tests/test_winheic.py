@@ -134,6 +134,14 @@ def test_missing_heif_extension_names_both_add_ons(monkeypatch, heic, tmp_path):
     assert not dest.exists()
 
 
+def test_reader_that_cannot_start_counts_as_missing_add_ons(monkeypatch, heic):
+    # WINCODEC_ERR_COMPONENTINITIALIZEFAILURE: what a clean Windows Server gives for a HEIC photo
+    windows(monkeypatch, open_error=WinError(0x88982F8B))
+    with pytest.raises(winheic.MissingWindowsHeicCodecError) as caught:
+        winheic.load_heic_via_windows(heic)
+    assert caught.value.missing == "both"
+
+
 def test_missing_hevc_extension_names_only_that_one(monkeypatch, heic):
     windows(monkeypatch, decode_error=WinError(0xC00D5212))         # MF_E_TOPO_CODEC_NOT_FOUND
     with pytest.raises(winheic.MissingWindowsHeicCodecError) as caught:

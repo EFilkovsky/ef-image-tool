@@ -31,12 +31,15 @@ HEVC_NAME = "HEVC Video Extensions"
 HEIF_STORE_URL = "ms-windows-store://pdp/?ProductId=9PMMSR1CGPWG"   # free
 HEVC_STORE_URL = "ms-windows-store://pdp/?ProductId=9NMZLZ57R3T7"   # $0.99; many PCs have the free OEM one
 
-# What Windows reports when it has no reader for a file: WINCODEC_ERR_COMPONENTNOTFOUND and
-# WINCODEC_ERR_UNKNOWNIMAGEFORMAT. A HEIC photo gets these when HEIF Image Extensions is missing.
-_NO_READER = frozenset({0x88982F50, 0x88982F07})
+# What Windows reports when it cannot start a reader for a file: WINCODEC_ERR_COMPONENTNOTFOUND,
+# WINCODEC_ERR_UNKNOWNIMAGEFORMAT, and WINCODEC_ERR_COMPONENTINITIALIZEFAILURE ("The component initialization
+# has failed"), which a clean Windows without HEIF Image Extensions gives for a HEIC photo (seen on GitHub's
+# Windows Server). For a real HEIF file these mean the add-ons are missing.
+_NO_READER = frozenset({0x88982F50, 0x88982F07, 0x88982F8B})
 # What the HEIF reader reports when the HEVC decoder it needs is missing: MF_E_TOPO_CODEC_NOT_FOUND ("No
-# suitable transform was found to encode or decode the content"), or the reader's own "component not found".
-_NO_HEVC = frozenset({0xC00D5212, 0x88982F50})
+# suitable transform was found to encode or decode the content"), or its own "component not found" or
+# "component initialization has failed".
+_NO_HEVC = frozenset({0xC00D5212, 0x88982F50, 0x88982F8B})
 # Brands in the "ftyp" box that mark a HEIF file (HEVC-coded and generic image brands).
 _HEIF_BRANDS = frozenset({b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs",
                           b"mif1", b"msf1", b"mif2", b"miaf"})
