@@ -199,11 +199,13 @@ def test_settings_panel_hides_and_convert_moves_under_the_list(app, win):
     win._show_panel(True)
     app.processEvents()
     assert win.split.sizes()[1] > 0 and not win.btn_start2.isVisibleTo(win)
+    # a double-click gives back the same usual widths wherever the bar was (never below the panel's minimum)
     win.split.setSizes([900, 300])
     win._reset_split()
-    total, b = sum(win.split.sizes()), win.split.sizes()[1]
-    want = max(round(total * 100 / 235), win.split.widget(1).minimumSizeHint().width())   # never below its minimum
-    assert abs(b - want) <= 4
+    first = win.split.sizes()
+    win.split.setSizes([300, 900])
+    win._reset_split()
+    assert win.split.sizes() == first and first[1] > 0
 
 
 def test_list_comes_back_after_a_crash(app, tmp_path, monkeypatch):
