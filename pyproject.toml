@@ -1,0 +1,20 @@
+# Settings for the checks that build\build_windows.ps1 and the GitHub check run.
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["build"]
+
+[tool.ruff.lint]
+# Errors, warnings, likely bugs, catch-all excepts that hide problems, and old-style code
+select = ["E", "F", "W", "B", "BLE", "UP", "S"]
+ignore = [
+    "S101",  # assert is how pytest checks things
+    "S603", "S607",  # the one subprocess call opens Explorer with a fixed command in list form
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S108"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

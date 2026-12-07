@@ -1,0 +1,6 @@
+# Everything needed to check and build EF Image Tool: the app's libraries plus the build and test tools.
+-r requirements.txt
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+pytest==9.2.0
+ruff==0.17.6

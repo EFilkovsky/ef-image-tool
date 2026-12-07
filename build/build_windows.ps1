@@ -1,0 +1,41 @@
+# Builds EF Image Tool on Windows: checks, the program folder, the self-test, the portable zip and the installer.
+# Run from the repository folder in PowerShell:   .\build\build_windows.ps1
+# The GitHub check (.github\workflows\ci.yml) runs this same script on a clean Windows machine.
+# Signing (once an Artifact Signing account exists): set EF_SIGN_COMMAND to the signtool command line that
+# ends in $f, for example:  signtool.exe sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256
+#   /dlib <path>\Azure.CodeSigning.Dlib.dll /dmdf <path>\metadata.json $f
+$ErrorActionPreference = 'Stop'
+Set-Location (Split-Path $PSScriptRoot -Parent)
+
+function Run($exe, [string[]]$arguments) {
+    & $exe @arguments
+    if ($LASTEXITCODE -ne 0) { throw "$exe $($arguments -join ' ') failed with exit code $LASTEXITCODE" }
+}
+
+Run python @('-m', 'pip', 'install', '--disable-pip-version-check', '-r', 'requirements-build.txt')
+Run python @('-m', 'ruff', 'check', 'app', 'tests')
+Run python @('-m', 'pytest')
+
+Remove-Item -Recurse -Force build\dist, build\work, build\samples, build\selftest-out -ErrorAction SilentlyContinue
+Run python @('-m', 'PyInstaller', '--noconfirm', '--clean', '--distpath', 'build\dist', '--workpath', 'build\work',
+             'build\efimagetool.spec')
+$exe = 'build\dist\EF Image Tool\EF Image Tool.exe'
+Copy-Item THIRD-PARTY-NOTICES.txt 'build\dist\EF Image Tool\'   # next to the exe, where people look
+
+if ($env:EF_SIGN_COMMAND) {
+    Run cmd @('/c', ($env:EF_SIGN_COMMAND -replace '\$f', "`"$exe`""))
+}
+
+# Self-test: the built program converts tricky sample pictures to every format and checks nothing came out blank.
+Run python @('tests\make_samples.py', 'build\samples')
+$p = Start-Process -FilePath $exe -ArgumentList @('--selftest', 'build\samples', 'build\selftest-out') -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode)). See build\selftest-out\selftest.txt" }
+
+$version = (& python -c "import sys; sys.path.insert(0, 'app'); from version import APP_VERSION; print(APP_VERSION)").Trim()
+Compress-Archive -Path 'build\dist\EF Image Tool' -DestinationPath "build\dist\EF-Image-Tool-$version-portable.zip" -Force
+
+$iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+$isccArgs = @("/DAppVersion=$version")
+if ($env:EF_SIGN_COMMAND) { $isccArgs += @('/DSIGN', "/Sefsign=$($env:EF_SIGN_COMMAND)") }
+Run $iscc ($isccArgs + @('build\installer.iss'))
+Write-Host "Done: build\dist\EF-Image-Tool-Setup-$version.exe and build\dist\EF-Image-Tool-$version-portable.zip"

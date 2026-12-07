@@ -3,14 +3,34 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 # Build output
 build/dist/
+build/work/
 build/build/
+build/samples/
+build/selftest-out/
 dist/
 *.exe
 *.zip
 *.msi
-# Local
+# Signing keys and secrets: never in the repository
+*.pfx
+*.p12
+*.pem
+*.key
+.env
+.env.*
+metadata.json
+# Editors and the system
+.vscode/
+.idea/
+*.swp
 .DS_Store
 Thumbs.db
+desktop.ini
 *.log
