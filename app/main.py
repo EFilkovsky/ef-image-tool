@@ -6,9 +6,12 @@ hands the files to a copy that is already open.
 from __future__ import annotations
 
 import contextlib
+import csv
 import json
 import logging
 import os
+import platform
+import re
 import shutil
 import sys
 import threading
@@ -16,17 +19,21 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QObject, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QByteArray, QLocale, QMimeData, QObject, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QDrag, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
-    QMenu, QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider,
+    QSpinBox, QSplitter, QSplitterHandle, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 import converter as cv
+import history
+import notify
+import session
 import theme
+import updates
 import winheic
 from logsetup import install_qt_message_handler, log_dir, setup_logging
 from version import APP_VERSION
@@ -37,9 +44,14 @@ APP_NAME = "EF Image Tool"
 APP_TAGLINE = "Convert and resize pictures"   # one line under the name, as the style sheet asks
 DONATE_URL = "https://paypal.me/filkove"
 SITE_URL = "https://www.eyalf.com/"
+HELP_URL = "https://www.eyalf.com/efimagetool.html"
+CONTACT_URL = "https://www.eyalf.com/#contact"
 APP_USER_MODEL_ID = "Filkovsky.EFImageTool"     # the installer's shortcuts carry the same ID
 SETTINGS_VERSION = 2
 WINDOW_FIRST, WINDOW_MIN = (1240, 800), (980, 640)
+RECENT_MAX = 8                 # folders under File > Recent folders
+UPDATE_EVERY = 20 * 3600       # seconds between automatic update checks (about once a day)
+SPLIT_DEFAULT = (135, 100)     # list : settings, the widths a double-click on the bar between them gives back
 
 
 def resource(rel: str) -> str:
@@ -65,6 +77,8 @@ def config_dir() -> Path:
 
 CONFIG_FILE = config_dir() / "settings.json"
 CONFIG_BACKUP = CONFIG_FILE.with_name("settings.bak.json")
+# The list while the app is open (see session.py): machine-local, next to the logs.
+SESSION_FILE = Path(os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "state")) / APP_NAME / "list.json"
 
 
 # -------------------------------------------------------------- config store
@@ -75,17 +89,24 @@ def clean_config(cfg) -> dict:
     look = cfg.get("theme")
     if cfg.get("version") is None and look == "dark":
         look = "eyal"   # 1.0.1's dark look is closest to Eyal's Theme; the new "dark" is the plain graphite one
+    # Until the person picks a text size, the app follows Windows' own Text size setting.
+    auto_size = cfg.get("text_size") is None or cfg.get("text_size_auto") is True
     out = {"version": SETTINGS_VERSION,
            "theme": theme.normalize_look(look),
-           "text_size": theme.normalize_text_size(cfg.get("text_size")),
+           "text_size": theme.system_text_size() if auto_size else theme.normalize_text_size(cfg.get("text_size")),
+           "text_size_auto": auto_size,
            "row_spacing": theme.normalize_spacing(cfg.get("row_spacing")),
            "calm": cfg.get("calm") if isinstance(cfg.get("calm"), bool) else True,
+           "check_updates": cfg.get("check_updates") if isinstance(cfg.get("check_updates"), bool) else True,
+           "update_checked": cfg.get("update_checked") if isinstance(cfg.get("update_checked"), (int, float)) else 0,
+           "recent": [p for p in cfg.get("recent", []) if isinstance(p, str) and p][:RECENT_MAX]
+           if isinstance(cfg.get("recent"), list) else [],
            "last": cv.Settings.from_dict(cfg.get("last")).to_dict(),
            "presets": {}}
     if isinstance(cfg.get("presets"), dict):
         out["presets"] = {str(k)[:80]: cv.Settings.from_dict(v).to_dict()
                           for k, v in cfg["presets"].items() if isinstance(v, dict)}
-    for key in ("last_dir", "window"):
+    for key in ("last_dir", "window", "split"):
         if isinstance(cfg.get(key), str):
             out[key] = cfg[key]
     return out
@@ -156,6 +177,7 @@ def ask(parent, title: str, text: str, action: str, danger: bool = False) -> boo
     box = QMessageBox(parent)
     box.setWindowTitle(APP_NAME)
     box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)   # the words can be copied
     box.setText(title)
     box.setInformativeText(text)
     yes = box.addButton(action, QMessageBox.ButtonRole.AcceptRole)
@@ -174,6 +196,7 @@ def tell(parent, title: str, text: str):
     box = QMessageBox(parent)
     box.setWindowTitle(APP_NAME)
     box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)   # the words can be copied
     box.setText(title)
     box.setInformativeText(text)
     box.addButton("Close", QMessageBox.ButtonRole.AcceptRole).setObjectName("Primary")
@@ -199,6 +222,7 @@ class ConflictDialog(QDialog):
         msg = QLabel(f"{dest.name} is already in {dest.parent}. EF Image Tool can save the new picture "
                      "with a number added, replace the old file, or skip this picture.")
         msg.setTextFormat(Qt.TextFormat.PlainText)   # file names are shown as they are, never as HTML
+        msg.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         msg.setWordWrap(True)
         msg.setObjectName("Soft")
         lay.addWidget(msg)
@@ -303,6 +327,20 @@ class SettingsDialog(QDialog):
         hint = QLabel("Menus and lists open in place, with no slide or fade. It changes right away.")
         hint.setObjectName("Hint")
         lay.addWidget(hint)
+        lab = theme.SpacedLabel("UPDATES", 0.1)
+        lab.setObjectName("SectionLabel")
+        lay.addSpacing(10)
+        lay.addWidget(lab)
+        upd = QCheckBox("Check for a newer version once a day")
+        upd.setChecked(cfg["check_updates"])
+        upd.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        upd.toggled.connect(window.set_check_updates)
+        lay.addWidget(upd)
+        hint = QLabel("EF Image Tool asks GitHub for the number of the latest version. Nothing about you or your "
+                      "pictures is sent. You can also check any time with Help > Check for updates.")
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
         close = QPushButton("Close")
         close.setObjectName("Primary")
         close.setDefault(True)
@@ -342,9 +380,97 @@ class SettingsDialog(QDialog):
         lay.addLayout(row)
 
 
+class ShortcutsDialog(QDialog):
+    """Help > Keyboard shortcuts: every shortcut of the menus, read from the menus themselves, so the list
+    is always right. The text can be selected and copied."""
+
+    def __init__(self, window: MainWindow):
+        super().__init__(window)
+        self.setWindowTitle(APP_NAME)
+        self.setMinimumWidth(520)      # the sheet's dialog width
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(8)
+        title = QLabel("Keyboard shortcuts")
+        title.setObjectName("DialogTitle")
+        lay.addWidget(title)
+        hint = QLabel("Alt and a menu's underlined letter open that menu. Tab and Shift+Tab move between controls.")
+        hint.setObjectName("Soft")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setAccessibleName("Keyboard shortcuts")
+        text.setPlainText(window.shortcut_text())
+        text.setTabStopDistance(150)
+        text.setMinimumHeight(360)
+        lay.addWidget(text, 1)
+        close = QPushButton("Close")
+        close.setObjectName("Primary")
+        close.setDefault(True)
+        close.clicked.connect(self.accept)
+        row = QHBoxLayout()
+        row.addWidget(close)
+        row.addStretch(1)
+        lay.addSpacing(11)
+        lay.addLayout(row)
+
+
+class ReportDialog(QDialog):
+    """Help > Report a problem: the details that help find the cause, ready to copy into a message sent
+    through the contact form on eyalf.com. Nothing is sent from the app."""
+
+    def __init__(self, window: MainWindow):
+        super().__init__(window)
+        self.setWindowTitle(APP_NAME)
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(8)
+        title = QLabel("Report a problem")
+        title.setObjectName("DialogTitle")
+        lay.addWidget(title)
+        msg = QLabel("Tell Eyal what happened through the contact form on eyalf.com. Copy the details below and "
+                     "paste them into your message: they help find the cause. They hold the app and Windows "
+                     "versions and the names of pictures that failed, and no pictures.")
+        msg.setObjectName("Soft")
+        msg.setWordWrap(True)
+        lay.addWidget(msg)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setAccessibleName("Details for the report")
+        self.details.setPlainText(window.diagnostics())
+        self.details.setMinimumHeight(190)
+        lay.addWidget(self.details, 1)
+        row = QHBoxLayout()
+        row.setSpacing(9)
+        self.copy_btn = QPushButton("Copy details")
+        self.copy_btn.setObjectName("Primary")
+        self.copy_btn.setDefault(True)
+        self.copy_btn.clicked.connect(self._copy)
+        row.addWidget(self.copy_btn)
+        form = QPushButton("Open the contact form")
+        form.setToolTip(CONTACT_URL)
+        form.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(CONTACT_URL)))
+        row.addWidget(form)
+        logs = QPushButton("Open log folder")
+        logs.clicked.connect(window.open_log_folder)
+        row.addWidget(logs)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        row.addWidget(close)
+        row.addStretch(1)
+        lay.addSpacing(11)
+        lay.addLayout(row)
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.details.toPlainText())
+        self.copy_btn.setText("Copied")
+
+
 # -------------------------------------------------------------------- worker
 class Worker(QObject):
-    item_status = Signal(int, str, str)          # row, status, detail
+    item_status = Signal(int, str, str, str)     # row, status, detail, new picture's path (when Done)
     progress = Signal(int, int, int, int)        # done, total, skipped, errors
     ask_conflict = Signal(str, int)              # dest path, remaining
     finished = Signal(int, int, int, bool, str)  # ok, skipped, errors, cancelled, folder to open
@@ -369,6 +495,7 @@ class Worker(QObject):
         self.done = self.skipped = self.errors = self.ok = 0
         self.first_dir = ""
         self.missing_heic = 0          # pictures that failed because Windows lacks its HEIC extensions
+        self.bytes_in = self.bytes_out = 0    # sizes of the converted originals and of their new pictures
 
     @staticmethod
     def _key(p) -> str:
@@ -443,16 +570,24 @@ class Worker(QObject):
         try:
             dest = self._resolve(cv.planned_destination(src, root, self.s), total - idx)
             if dest is None:
-                self._emit(self.item_status, row, "Skipped", "A file with this name is already there.")
+                self._emit(self.item_status, row, "Skipped", "A file with this name is already there.", "")
                 with self._counts_lock:
                     self.skipped += 1
             elif not self.cancel:
-                self._emit(self.item_status, row, "Converting", "")
+                self._emit(self.item_status, row, "Converting", "", "")
                 with self._heavy if self._is_heavy(src) else contextlib.nullcontext():
                     w, h, note = cv.convert_one(src, dest, self.s)
-                self._emit(self.item_status, row, "Done", f"{w:,} × {h:,} → {dest}" + (f" {note}" if note else ""))
+                self._emit(self.item_status, row, "Done", f"{w:,} × {h:,} → {dest}" + (f" {note}" if note else ""),
+                           str(dest))
+                try:
+                    sizes = (src.stat().st_size, dest.stat().st_size)
+                except OSError:
+                    sizes = (0, 0)
                 with self._counts_lock:
                     self.ok += 1
+                    if sizes[0] and sizes[1]:
+                        self.bytes_in += sizes[0]
+                        self.bytes_out += sizes[1]
                     if not self.first_dir:
                         self.first_dir = str(dest.parent)
         except Exception as e:  # noqa: BLE001 - one bad file fails its own row, never the batch
@@ -461,7 +596,7 @@ class Worker(QObject):
                 log.warning("Could not convert %s: %s", src, e)
             else:
                 log.exception("Could not convert %s", src)
-            self._emit(self.item_status, row, "Error", cv.friendly_error(e))
+            self._emit(self.item_status, row, "Error", cv.friendly_error(e), "")
             with self._counts_lock:
                 self.errors += 1
                 self.missing_heic += heic
@@ -553,7 +688,7 @@ class DropFrame(QFrame):
         self.style().polish(self)
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls():
+        if e.mimeData().hasUrls() and e.source() is None:   # not rows dragged out of the list itself
             e.acceptProposedAction()
             self._hover(True)
 
@@ -563,6 +698,48 @@ class DropFrame(QFrame):
     def dropEvent(self, e):
         self._hover(False)
         self.dropped.emit([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
+
+
+class FileTable(QTableWidget):
+    """The list. Selected rows can be dragged out to File Explorer, an email or another app: a converted
+    row gives its new picture and any other row its original. Dragging out always copies; nothing moves."""
+
+    def __init__(self, window):
+        super().__init__(0, 4)
+        self._window = window
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+
+    def startDrag(self, _actions):
+        paths = self._window.drag_paths()
+        if not paths:
+            return
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
+
+
+class _SplitHandle(QSplitterHandle):
+    def mouseDoubleClickEvent(self, _e):
+        self.splitter().reset.emit()
+
+
+class Splitter(QSplitter):
+    """The bar between the list and the settings: drag it to share the room, drag it all the way right to
+    hide the settings, double-click it to go back to the usual widths (as in EF Komanda)."""
+    reset = Signal()
+
+    def createHandle(self):
+        h = _SplitHandle(self.orientation(), self)
+        h.setToolTip("Drag to resize. Double-click to reset.")
+        return h
+
+
+class UpdateBridge(QObject):
+    """Carries the answer of an update check from its thread to the window: (release or None, problem, manual)."""
+    done = Signal(object, str, bool)
 
 
 def card(title: str):
@@ -592,30 +769,52 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(*WINDOW_MIN)
         self.setAcceptDrops(True)
         self.cfg = load_config()
-        self.items = []   # list of dicts: path, root
+        # The list: one dict per picture (see _new_item). Row r of the table always shows self.items[r].
+        self.items = []
         self.keys = set()
+        self.history = history.History()
+        self.acts = {}
         self.thread = None
         self.worker = None
         self.scanner = None
+        self._scan_before = None      # the list before the current add, for Undo
         self.pending_paths = []
         self.probe_threads = []
         self.last_out = ""
         self._closing = False
         self._incoming = []
-        self._incoming_timer = QTimer(self)
-        self._incoming_timer.setSingleShot(True)
-        self._incoming_timer.setInterval(300)
-        self._incoming_timer.timeout.connect(self._flush_incoming)
+        self._sort = (-1, Qt.SortOrder.AscendingOrder)
+        self._release = None          # a newer version found by the update check
+        self._update_busy = False
+        self._was_maximized = False
+        self._split_sizes = None
+        self._incoming_timer = self._timer(300, self._flush_incoming)
+        self._find_timer = self._timer(150, self._apply_filter)
+        self._out_timer = self._timer(300, self._check_out_folder)
+        self._session_timer = self._timer(1500, self._save_session)
+        self._settings_timer = self._timer(2000, self._save_last_settings)
+        self._updates = UpdateBridge()
+        self._updates.done.connect(self._on_update_result)
         self._dots = {k: theme.status_dot(theme.colors(ASSETS, "eyal")[k]) for k in ("ok", "warn", "error")}
         self._build()
+        self._build_menus()
         self._apply_settings(cv.Settings.from_dict(self.cfg.get("last")))
+        self._watch_settings()
         self._refresh_presets()
         self.apply_look()
         self._restore_geometry()
+        self._restore_session()
         self._update_buttons()
         # Nothing shows a focus ring until the person presses Tab (the backdrop takes focus, not Tab).
         self.backdrop.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.backdrop.setFocus()
+
+    def _timer(self, ms: int, slot) -> QTimer:
+        t = QTimer(self)
+        t.setSingleShot(True)
+        t.setInterval(ms)
+        t.timeout.connect(slot)
+        return t
 
     # ----------------------------------------------------------- layout
     def _build(self):
@@ -624,9 +823,7 @@ class MainWindow(QMainWindow):
         self.message = QLabel(self.backdrop)
         self.message.setObjectName("Message")
         self.message.hide()
-        self._message_timer = QTimer(self)
-        self._message_timer.setSingleShot(True)
-        self._message_timer.timeout.connect(self.message.hide)
+        self._message_timer = self._timer(2600, self.message.hide)
         v = QVBoxLayout(self.backdrop)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
@@ -650,7 +847,8 @@ class MainWindow(QMainWindow):
         th.addSpacing(10)
         th.addLayout(tcol)
         th.addStretch(1)
-        for text, slot, tip in (("Settings...", self._open_settings, "Look, text size, row spacing and animations"),
+        for text, slot, tip in (("Settings...", self._open_settings, "Look, text size, row spacing, animations "
+                                 "and updates (Ctrl+,)"),
                                 ("About...", self._about, None),
                                 ("Donate", self._donate, DONATE_URL)):
             b = QPushButton(text)
@@ -660,13 +858,39 @@ class MainWindow(QMainWindow):
             th.addWidget(b)
         v.addWidget(top)
 
+        # a newer version: a quiet bar under the top bar, never a window that takes the focus
+        self.update_wrap = QWidget()
+        uw = QHBoxLayout(self.update_wrap)
+        uw.setContentsMargins(20, 12, 20, 0)
+        bar = QFrame()
+        bar.setObjectName("UpdateBar")
+        ub = QHBoxLayout(bar)
+        ub.setContentsMargins(13, 8, 13, 8)
+        ub.setSpacing(9)
+        self.update_lbl = QLabel()
+        self.update_lbl.setWordWrap(True)
+        self.update_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ub.addWidget(self.update_lbl, 1)
+        for text, slot, tip in (("Download", self._download_update,
+                                 "Downloads the installer from GitHub. Run it to update; your settings stay."),
+                                ("What's new", self._open_release_page, "Opens the new version's page on GitHub"),
+                                ("Not now", self._hide_update_bar, "Hides this until EF Image Tool starts again")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            ub.addWidget(b)
+        uw.addWidget(bar)
+        self.update_wrap.hide()
+        v.addWidget(self.update_wrap)
+
         body = QHBoxLayout()
         body.setContentsMargins(20, 16, 20, 16)
-        body.setSpacing(11)
         v.addLayout(body, 1)
 
         # ---- left column
-        left = QVBoxLayout()
+        left_w = QWidget()
+        left = QVBoxLayout(left_w)
+        left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(11)
         self._columns = [left]
         self.drop = DropFrame()
@@ -681,9 +905,11 @@ class MainWindow(QMainWindow):
         dr.setSpacing(9)
         dr.addStretch(1)
         self.btn_add_files = QPushButton("Add files...")
+        self.btn_add_files.setToolTip("Add pictures (Ctrl+O)")
         self.btn_add_files.clicked.connect(self._pick_files)
         dr.addWidget(self.btn_add_files)
         self.btn_add_folder = QPushButton("Add folder...")
+        self.btn_add_folder.setToolTip("Add every picture in a folder (Ctrl+Shift+O)")
         self.btn_add_folder.clicked.connect(self._pick_folder)
         dr.addWidget(self.btn_add_folder)
         dr.addStretch(1)
@@ -697,7 +923,22 @@ class MainWindow(QMainWindow):
         left.addWidget(self.drop)
 
         qp, ql, self.queue_head = card("Queue")
-        self.table = QTableWidget(0, 4)
+        ql.removeWidget(self.queue_head)
+        head = QHBoxLayout()
+        head.setSpacing(9)
+        head.addWidget(self.queue_head, 1)
+        self.find_edit = QLineEdit()
+        self.find_edit.setPlaceholderText("Find in the list")
+        self.find_edit.setAccessibleName("Find in the list")
+        self.find_edit.setToolTip("Shows only the pictures whose name, type or status has these words (Ctrl+F). "
+                                  "Esc clears it.")
+        self.find_edit.setClearButtonEnabled(True)
+        self.find_edit.setMaximumWidth(240)
+        self.find_edit.textChanged.connect(lambda _t: self._find_timer.start())
+        head.addWidget(self.find_edit)
+        ql.insertLayout(0, head)
+        self.table = FileTable(self)
+        self.table.setAccessibleName("Pictures in the list")
         self.table.setHorizontalHeaderLabels([c.upper() for c in self.COLS])
         hh = self.table.horizontalHeader()
         # Fixed widths the person can drag. ResizeToContents re-measured every row on every change and
@@ -705,6 +946,11 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for col in (1, 2, 3):
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)   # widths: _fit_columns
+        hh.setSectionsClickable(True)
+        hh.setSortIndicatorShown(True)
+        hh.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        hh.setToolTip("Click a column title to sort the list. Click it again to reverse the order.")
+        hh.sectionClicked.connect(self._sort_by)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.table.verticalHeader().setVisible(False)
         self.table.setShowGrid(False)
@@ -713,17 +959,17 @@ class MainWindow(QMainWindow):
         self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._table_menu)
-        self.table.doubleClicked.connect(lambda i: self._open_item(i.row()))
+        self.table.activated.connect(lambda i: self._open_item(i.row()))   # double-click or Enter
         ql.addWidget(self.table, 1)
-        self.empty_lbl = QLabel("No pictures yet. Drop them on this window, or use Add files...")
+        self.empty_lbl = QLabel()
         self.empty_lbl.setObjectName("Empty")
         self.empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_lbl.setWordWrap(True)
         ql.addWidget(self.empty_lbl, 1)
         left.addWidget(qp, 1)
-        QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self.table, activated=self._remove_selected)
 
         sp = QFrame()
         sp.setObjectName("Card")
@@ -732,9 +978,11 @@ class MainWindow(QMainWindow):
         self.status_lbl = QLabel("Add pictures to get started.")
         self.status_lbl.setObjectName("Soft")
         self.status_lbl.setWordWrap(True)
+        self.status_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         sl.addWidget(self.status_lbl)
         self.bar = QProgressBar()
         self.bar.setValue(0)
+        self.bar.setAccessibleName("Progress")
         sl.addWidget(self.bar)
         srow = QHBoxLayout()
         srow.setSpacing(9)
@@ -744,13 +992,16 @@ class MainWindow(QMainWindow):
         self.btn_clear = QPushButton("Clear list")
         self.btn_clear.clicked.connect(self._clear)
         self.btn_cancel = QPushButton("Stop")
-        self.btn_cancel.setToolTip("Stop after the pictures being converted now")
         self.btn_cancel.clicked.connect(self._cancel)
-        for b in (self.btn_open_out, self.btn_clear, self.btn_cancel):
+        # Convert also shows here while the settings panel is hidden, so it is never out of reach
+        self.btn_start2 = QPushButton("Convert")
+        self.btn_start2.setObjectName("Primary")
+        self.btn_start2.clicked.connect(self._start)
+        self.btn_start2.hide()
+        for b in (self.btn_open_out, self.btn_clear, self.btn_cancel, self.btn_start2):
             srow.addWidget(b)
         sl.addLayout(srow)
         left.addWidget(sp)
-        body.addLayout(left, 135)
 
         # ---- right column (scrolls, so it fits at Extra large text in the smallest window)
         right_box = QWidget()
@@ -779,6 +1030,7 @@ class MainWindow(QMainWindow):
         r = QHBoxLayout()
         r.addWidget(QLabel("Format"))
         self.fmt = QComboBox()
+        self.fmt.setAccessibleName("Format")
         self.fmt.addItems(list(cv.OUTPUT_FORMATS))
         self.fmt.currentTextChanged.connect(self._fmt_changed)
         r.addWidget(self.fmt)
@@ -788,6 +1040,7 @@ class MainWindow(QMainWindow):
         self.q_lbl = QLabel("Quality")
         r.addWidget(self.q_lbl)
         self.quality = QSlider(Qt.Orientation.Horizontal)
+        self.quality.setAccessibleName("Quality")
         self.quality.setRange(1, 100)
         self.quality.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.q_val = QLabel("85")
@@ -827,8 +1080,9 @@ class MainWindow(QMainWindow):
         self.le = QSpinBox()
         self.le.setRange(1, 65000)
         self.le.setSuffix(" px")
-        for sb in (self.pct, self.ew, self.eh, self.le):
+        for sb, name in ((self.pct, "Percent"), (self.ew, "Width"), (self.eh, "Height"), (self.le, "Longest side")):
             sb.setFixedWidth(118)
+            sb.setAccessibleName(name)
         g.addWidget(self.r_none, 0, 0)
         g.addWidget(self.r_pct, 1, 0)
         g.addWidget(self.pct, 1, 1)
@@ -872,16 +1126,25 @@ class MainWindow(QMainWindow):
         r = QHBoxLayout()
         self.out_edit = QLineEdit()
         self.out_edit.setPlaceholderText("Choose a folder...")
+        self.out_edit.setAccessibleName("Output folder")
+        self.out_edit.textChanged.connect(lambda _t: self._out_timer.start())
         r.addWidget(self.out_edit, 1)
         self.btn_browse = QPushButton("Choose folder...")
         self.btn_browse.clicked.connect(self._browse_out)
         r.addWidget(self.btn_browse)
         ol.addLayout(r)
+        # what is wrong with a typed folder, said while typing (the box is never cleared)
+        self.out_note = QLabel()
+        self.out_note.setObjectName("FieldNote")
+        self.out_note.setWordWrap(True)
+        self.out_note.hide()
+        ol.addWidget(self.out_note)
         self.mirror = QCheckBox("Keep the subfolders")
         ol.addWidget(self.mirror)
         r = QHBoxLayout()
         r.addWidget(QLabel("When a name is taken"))
         self.conflict = QComboBox()
+        self.conflict.setAccessibleName("When a name is taken")
         for label, key in (("Ask me", "ask"), ("Keep both (add a number)", "rename"),
                            ("Skip", "skip"), ("Replace the old file", "overwrite")):
             self.conflict.addItem(label, key)
@@ -891,9 +1154,8 @@ class MainWindow(QMainWindow):
         self.strip = QCheckBox("Remove all photo details (camera, date and place)")
         ol.addWidget(self.strip)
         self.keep_gps = QCheckBox("Keep where the photo was taken (GPS)")
-        self.keep_gps.setToolTip("Off by default: shared pictures do not show where they were taken.")
         ol.addWidget(self.keep_gps)
-        self.strip.toggled.connect(lambda on: self.keep_gps.setEnabled(not on))
+        self.strip.toggled.connect(self._gps_enable)
         self.og.idToggled.connect(self._out_enable)
         right.addWidget(op)
 
@@ -907,7 +1169,9 @@ class MainWindow(QMainWindow):
         scroll.viewport().setAutoFillBackground(False)
         right_box.setAutoFillBackground(False)
         # Convert stays in view below the settings, however small the window or large the text
-        right_outer = QVBoxLayout()
+        right_w = QWidget()
+        right_outer = QVBoxLayout(right_w)
+        right_outer.setContentsMargins(0, 0, 0, 0)
         right_outer.setSpacing(11)
         right_outer.addWidget(scroll, 1)
         sr = QHBoxLayout()
@@ -917,7 +1181,19 @@ class MainWindow(QMainWindow):
         self.btn_start.clicked.connect(self._start)
         sr.addWidget(self.btn_start)
         right_outer.addLayout(sr)
-        body.addLayout(right_outer, 100)
+
+        # the list and the settings share the width; the bar between them moves, hides the settings, resets
+        self.split = Splitter(Qt.Orientation.Horizontal)
+        self.split.setHandleWidth(11)
+        self.split.addWidget(left_w)
+        self.split.addWidget(right_w)
+        self.split.setCollapsible(0, False)
+        self.split.setCollapsible(1, True)
+        self.split.setStretchFactor(0, SPLIT_DEFAULT[0])
+        self.split.setStretchFactor(1, SPLIT_DEFAULT[1])
+        self.split.splitterMoved.connect(self._split_moved)
+        self.split.reset.connect(self._reset_split)
+        body.addWidget(self.split)
 
         # footer
         foot = QWidget()
@@ -939,9 +1215,110 @@ class MainWindow(QMainWindow):
         for b in self.findChildren(QPushButton) + self.findChildren(QCheckBox) + self.findChildren(QRadioButton):
             b.setFocusPolicy(Qt.FocusPolicy.TabFocus)   # the focus ring shows after Tab, not after a click
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-        QShortcut(QKeySequence(QKeySequence.StandardKey.ZoomIn), self, activated=lambda: self._step_text(1))
-        QShortcut(QKeySequence(QKeySequence.StandardKey.ZoomOut), self, activated=lambda: self._step_text(-1))
-        QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.set_text_size("normal"))
+        QShortcut(QKeySequence("Ctrl+W"), self, activated=self.close)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._escape)
+
+    def _act(self, menu: QMenu, text: str, slot, keys=(), tip: str = "", checkable: bool = False) -> QAction:
+        a = QAction(text, self)
+        if keys:
+            a.setShortcuts([QKeySequence(k) for k in keys])
+        if tip:
+            a.setToolTip(tip)
+        if checkable:
+            a.setCheckable(True)
+            a.toggled.connect(slot)
+        else:
+            a.triggered.connect(lambda _checked=False, f=slot: f())
+        menu.addAction(a)
+        return a
+
+    def _build_menus(self):
+        """The Windows menu bar: Alt and the underlined letter open a menu, and every command shows its
+        shortcut. Menu items that can't be used now say why when the pointer rests on them."""
+        mb = self.menuBar()
+        A = self.acts
+        f = mb.addMenu("&File")
+        A["add_files"] = self._act(f, "&Add files...", self._pick_files, ["Ctrl+O"])
+        A["add_folder"] = self._act(f, "Add &folder...", self._pick_folder, ["Ctrl+Shift+O"])
+        self.recent_menu = f.addMenu("&Recent folders")
+        self.recent_menu.aboutToShow.connect(self._fill_recent)
+        f.addSeparator()
+        A["open_out"] = self._act(f, "Open &output folder", self._open_out)
+        A["save_csv"] = self._act(f, "&Save list as CSV...", self._save_csv, ["Ctrl+S"])
+        f.addSeparator()
+        A["convert"] = self._act(f, "&Convert", self._start, ["Ctrl+Enter", "Ctrl+Return"])
+        A["stop"] = self._act(f, "S&top", self._cancel)
+        f.addSeparator()
+        A["exit"] = self._act(f, "E&xit\tAlt+F4", self.close)
+        e = mb.addMenu("&Edit")
+        A["undo"] = self._act(e, "&Undo", self.undo, ["Ctrl+Z"])
+        A["redo"] = self._act(e, "&Redo", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"])
+        e.addSeparator()
+        A["cut"] = self._act(e, "Cu&t", self.cut_rows, ["Ctrl+X"])
+        A["copy"] = self._act(e, "&Copy", self.copy_rows, ["Ctrl+C"])
+        A["paste"] = self._act(e, "&Paste", self.paste_files, ["Ctrl+V"],
+                               tip="Adds pictures or folders copied in File Explorer")
+        e.addSeparator()
+        A["select_all"] = self._act(e, "Select &all", self._select_all, ["Ctrl+A"])
+        A["find"] = self._act(e, "&Find in list", self._focus_find, ["Ctrl+F"])
+        e.addSeparator()
+        A["remove"] = self._act(e, "Re&move from list", self._remove_selected, ["Del"])
+        A["clear"] = self._act(e, "C&lear list", self._clear)
+        w = mb.addMenu("&View")
+        A["settings"] = self._act(w, "&Settings...", self._open_settings, ["Ctrl+,"])
+        w.addSeparator()
+        A["bigger"] = self._act(w, "&Bigger text", lambda: self._step_text(1), ["Ctrl+=", "Ctrl++"])
+        A["smaller"] = self._act(w, "S&maller text", lambda: self._step_text(-1), ["Ctrl+-"])
+        A["normal_text"] = self._act(w, "&Normal text size", lambda: self.set_text_size("normal"), ["Ctrl+0"])
+        w.addSeparator()
+        A["panel"] = self._act(w, "Settings &panel", self._show_panel, checkable=True,
+                               tip="Hide the settings to give the list the whole width. Convert then shows "
+                                   "under the list.")
+        A["panel"].setChecked(True)
+        A["full"] = self._act(w, "&Full screen", self._full_screen, ["F11"], checkable=True)
+        self.presets_menu = mb.addMenu("&Presets")
+        self.presets_menu.aboutToShow.connect(self._fill_presets_menu)
+        self._fill_presets_menu()
+        h = mb.addMenu("&Help")
+        A["help"] = self._act(h, "&How to use EF Image Tool (eyalf.com)",
+                              lambda: QDesktopServices.openUrl(QUrl(HELP_URL)), ["F1"], tip=HELP_URL)
+        A["keys"] = self._act(h, "&Keyboard shortcuts", self._show_shortcuts, ["Ctrl+/"])
+        h.addSeparator()
+        A["updates"] = self._act(h, "Check for &updates...", lambda: self.check_updates(manual=True))
+        A["report"] = self._act(h, "&Report a problem...", self._report)
+        A["logs"] = self._act(h, "Open &log folder", self.open_log_folder)
+        A["licenses"] = self._act(h, "&Third-party licenses", self._open_licenses)
+        h.addSeparator()
+        A["donate"] = self._act(h, "&Donate", self._donate, tip=DONATE_URL)
+        A["about"] = self._act(h, "&About EF Image Tool", self._about)
+        for m in (f, e, w, self.presets_menu, h, self.recent_menu):
+            m.setToolTipsVisible(True)
+
+    def shortcut_text(self) -> str:
+        """Every shortcut, menu by menu, as lines of "keys<Tab>command"."""
+        out = []
+        for top in self.menuBar().actions():
+            menu = top.menu()
+            rows = []
+            for a in menu.actions():
+                keys = [k.toString(QKeySequence.SequenceFormat.NativeText) for k in a.shortcuts()[:1]]
+                name, _, shown = a.text().replace("&&", "\0").replace("&", "").replace("\0", "&").partition("\t")
+                if a in (self.acts.get("undo"), self.acts.get("redo")):
+                    name = name.split(" ")[0]          # not the change it would undo now
+                if shown:
+                    keys.append(shown)
+                if keys:
+                    rows.append(f"{keys[0]}\t{name}")
+            if rows:
+                out += [menu.title().replace("&", ""), *rows, ""]
+        out += ["Anywhere",
+                "Ctrl+W\tClose the window",
+                "Esc\tClose a dialog, clear the search or leave full screen",
+                "Tab, Shift+Tab\tMove to the next or previous control",
+                "Space\tTick a box or press the highlighted button",
+                "Enter\tOpen the chosen picture, or press a dialog's main button",
+                "Alt\tShow the underlined letters of the menus"]
+        return "\n".join(out)
 
     # ----------------------------------------------------- settings <-> UI
     def _apply_settings(self, s: cv.Settings):
@@ -961,10 +1338,25 @@ class MainWindow(QMainWindow):
         self.conflict.setCurrentIndex(max(0, self.conflict.findData(s.conflict)))
         self.strip.setChecked(s.strip_metadata)
         self.keep_gps.setChecked(s.keep_location)
-        self.keep_gps.setEnabled(not s.strip_metadata)
+        self._gps_enable(s.strip_metadata)
         self._fmt_changed(self.fmt.currentText())
         self._resize_enable()
         self._out_enable()
+
+    def _watch_settings(self):
+        """The settings on the right are saved a moment after any change, so a crash never loses them."""
+        def changed(*_):
+            self._settings_timer.start()
+        for sig in (self.fmt.currentTextChanged, self.quality.valueChanged, self.rg.idToggled,
+                    self.pct.valueChanged, self.ew.valueChanged, self.eh.valueChanged, self.le.valueChanged,
+                    self.no_enlarge.toggled, self.og.idToggled, self.out_edit.textChanged, self.mirror.toggled,
+                    self.chk_sub.toggled, self.conflict.currentIndexChanged, self.strip.toggled,
+                    self.keep_gps.toggled):
+            sig.connect(changed)
+
+    def _save_last_settings(self):
+        self.cfg["last"] = self.current_settings().to_dict()
+        save_config(self.cfg)
 
     def current_settings(self) -> cv.Settings:
         modes = {0: "none", 1: "percent", 2: "exact", 3: "long_edge"}
@@ -980,10 +1372,17 @@ class MainWindow(QMainWindow):
             conflict=self.conflict.currentData(), strip_metadata=self.strip.isChecked(),
             keep_location=self.keep_gps.isChecked()).normalized()
 
+    @staticmethod
+    def _tip(w, enabled: bool, on_tip: str, off_tip: str):
+        """Enable or disable a control. A disabled one always says why, on hover and to screen readers."""
+        w.setEnabled(enabled)
+        text = on_tip if enabled else off_tip
+        w.setToolTip(text)
+        if isinstance(w, QWidget):
+            w.setAccessibleDescription(text)
+
     def _fmt_changed(self, f):
         lossy = f in ("JPG", "WebP")
-        self.quality.setEnabled(lossy)
-        self.q_lbl.setEnabled(lossy)
         notes = {
             "JPG": "Smallest photos. Transparency is filled with white. Above 95, files grow with no visible gain.",
             "PNG": "Lossless, keeps transparency.",
@@ -994,24 +1393,55 @@ class MainWindow(QMainWindow):
             "ICO": "Windows icon with every size from 16 to 256 px.",
         }
         self.fmt_note.setText(notes.get(f, ""))
-        if not lossy:
-            self.quality.setToolTip("Quality applies to JPG and WebP only.")
-        else:
-            self.quality.setToolTip("")
+        self._tip(self.quality, lossy, "", "Quality applies to JPG and WebP only.")
+        self.q_lbl.setEnabled(lossy)
 
     def _resize_enable(self, *_):
         i = self.rg.checkedId()
-        self.pct.setEnabled(i == 1)
+        self._tip(self.pct, i == 1, "", "Pick Percent to use this.")
         for w in (self.ew, self.eh):
-            w.setEnabled(i == 2)
-        self.le.setEnabled(i == 3)
-        self.no_enlarge.setEnabled(i != 0)
+            self._tip(w, i == 2, "", "Pick Fit inside to use this.")
+        self._tip(self.le, i == 3, "", "Pick Longest side to use this.")
+        self._tip(self.no_enlarge, i != 0, "", "Pick a way to resize first.")
 
     def _out_enable(self, *_):
         f = self.o_folder.isChecked()
-        self.out_edit.setEnabled(f)
-        self.btn_browse.setEnabled(f)
-        self.mirror.setEnabled(f)
+        for w in (self.out_edit, self.btn_browse, self.mirror):
+            self._tip(w, f, "", "Pick In this folder to use this.")
+        self._check_out_folder()
+
+    def _gps_enable(self, strip: bool):
+        self._tip(self.keep_gps, not strip, "Off by default: shared pictures do not show where they were taken.",
+                  "Off because Remove all photo details is ticked.")
+
+    def out_folder_note(self) -> tuple[str, bool]:
+        """(what to say under the output folder box, whether it is a problem) for the text typed in it."""
+        if not self.o_folder.isChecked():
+            return "", False
+        t = self.out_edit.text().strip()
+        if not t:
+            return "Choose the folder the new pictures go to.", False
+        if not os.path.isabs(t):
+            return "Type a full folder path, like C:\\Pictures\\Converted, or use Choose folder...", True
+        p = Path(t)
+        if p.exists() and not p.is_dir():
+            return "That is a file, not a folder. Choose a folder.", True
+        if not p.exists():
+            return "This folder is not there yet. EF Image Tool makes it when you convert.", False
+        return "", False
+
+    def _check_out_folder(self):
+        note, problem = self.out_folder_note()
+        self.out_note.setText(note)
+        self.out_note.setVisible(bool(note))
+        for w, prop, val in ((self.out_note, "objectName", "FieldError" if problem else "FieldNote"),
+                             (self.out_edit, "error", "true" if problem else "false")):
+            if prop == "objectName":
+                w.setObjectName(val)
+            else:
+                w.setProperty(prop, val)
+            w.style().unpolish(w)
+            w.style().polish(w)
 
     def _quick_size(self, mode, size):
         if mode == "exact":
@@ -1032,6 +1462,37 @@ class MainWindow(QMainWindow):
         if select:
             self.preset_box.setCurrentText(select)
         self.preset_box.blockSignals(False)
+
+    def _fill_presets_menu(self):
+        m = self.presets_menu
+        m.clear()
+        names = sorted(self.cfg.get("presets", {}))
+        a = m.addAction("&Save preset...")
+        a.setToolTip("Save the settings on the right as a preset")
+        a.triggered.connect(lambda _=False: self._save_preset())
+        dm = m.addMenu("&Delete preset")
+        dm.setToolTipsVisible(True)
+        dm.menuAction().setEnabled(bool(names))
+        dm.menuAction().setToolTip("" if names else "No presets are saved yet.")
+        for name in names:
+            dm.addAction(name.replace("&", "&&")).triggered.connect(
+                lambda _=False, n=name: self._delete_named_preset(n))
+        m.addSeparator()
+        if not names:
+            a = m.addAction("No presets yet")
+            a.setEnabled(False)
+            a.setToolTip("Saved presets show here. Choose one to use its settings.")
+        for name in names:
+            a = m.addAction(name.replace("&", "&&"))
+            a.setToolTip("Use these settings")
+            a.triggered.connect(lambda _=False, n=name: self._use_preset(n))
+
+    def _use_preset(self, name):
+        p = self.cfg.get("presets", {}).get(name)
+        if p:
+            self._apply_settings(cv.Settings.from_dict(p))
+            self._refresh_presets(select=name)
+            self.show_message(f"Using the {name} preset.")
 
     def _load_preset(self, idx):
         if idx <= 0:
@@ -1065,7 +1526,9 @@ class MainWindow(QMainWindow):
         if self.preset_box.currentIndex() <= 0:
             tell(self, "Choose a preset first", "Pick the preset to delete in the Preset list.")
             return
-        name = self.preset_box.currentText()
+        self._delete_named_preset(self.preset_box.currentText())
+
+    def _delete_named_preset(self, name):
         if name in self.cfg["presets"] and ask(self, f"Delete the {name} preset?",
                                                "The preset is removed. Your pictures and other presets stay.",
                                                "Delete preset"):
@@ -1100,6 +1563,8 @@ class MainWindow(QMainWindow):
             col.setSpacing(gap)
         for r in range(self.table.rowCount()):
             self._color_status(r)
+        k = theme.TEXT_SIZES[size]
+        self.find_edit.setMaximumWidth(round(240 * k))
         QTimer.singleShot(0, self._fit_columns)
 
     def _fit_columns(self):
@@ -1120,6 +1585,14 @@ class MainWindow(QMainWindow):
         super().resizeEvent(e)
         self._fit_table()
 
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == e.Type.WindowStateChange and "full" in self.acts:
+            a = self.acts["full"]
+            a.blockSignals(True)
+            a.setChecked(self.isFullScreen())
+            a.blockSignals(False)
+
     def _logo_pixmap(self, light: bool) -> QPixmap:
         pm = QPixmap(resource(f"assets/{'logo_header_dark.png' if light else 'logo_header.png'}"))
         dpr = self.devicePixelRatioF()
@@ -1134,6 +1607,7 @@ class MainWindow(QMainWindow):
 
     def set_text_size(self, size):
         self.cfg["text_size"] = theme.normalize_text_size(size)
+        self.cfg["text_size_auto"] = False    # the person's choice now wins over Windows' setting
         save_config(self.cfg)
         self.apply_look()
 
@@ -1146,6 +1620,10 @@ class MainWindow(QMainWindow):
         self.cfg["calm"] = bool(calm)
         save_config(self.cfg)
         theme.apply_motion(self.cfg["calm"])
+
+    def set_check_updates(self, on):
+        self.cfg["check_updates"] = bool(on)
+        save_config(self.cfg)
 
     def show_message(self, text: str, seconds: float = 2.6):
         """The sheet's message: bottom center, panel fill, accent border, gone after 2.6 seconds."""
@@ -1171,6 +1649,58 @@ class MainWindow(QMainWindow):
         geo = self.cfg.get("window")
         if not (geo and self.restoreGeometry(QByteArray.fromBase64(geo.encode("ascii")))):
             self.resize(*WINDOW_FIRST)   # Qt moves a window whose screen is gone onto the main screen
+        split = self.cfg.get("split")
+        if split:
+            self.split.restoreState(QByteArray.fromBase64(split.encode("ascii")))
+        QTimer.singleShot(0, self._split_moved)
+
+    # ------------------------------------------------- panes and full screen
+    def _split_moved(self, *_):
+        collapsed = self.split.sizes()[1] == 0
+        self.btn_start2.setVisible(collapsed)
+        a = self.acts.get("panel")
+        if a is not None and a.isChecked() == collapsed:
+            a.blockSignals(True)
+            a.setChecked(not collapsed)
+            a.blockSignals(False)
+        self._fit_table()
+
+    def _reset_split(self):
+        total = sum(self.split.sizes()) or self.split.width()
+        a, b = SPLIT_DEFAULT
+        self.split.setSizes([round(total * a / (a + b)), round(total * b / (a + b))])
+        self._split_moved()
+
+    def _show_panel(self, on):
+        sizes = self.split.sizes()
+        if on:
+            if self._split_sizes and self._split_sizes[1] > 0:
+                self.split.setSizes(self._split_sizes)
+            else:
+                self._reset_split()
+        else:
+            self._split_sizes = sizes
+            self.split.setSizes([sum(sizes), 0])
+        self._split_moved()
+
+    def _full_screen(self, on):
+        if on and not self.isFullScreen():
+            self._was_maximized = self.isMaximized()
+            self.showFullScreen()
+            self.show_message("Full screen. Press F11 or Esc to leave it.")
+        elif not on and self.isFullScreen():
+            if self._was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+
+    def _escape(self):
+        if self.isFullScreen():
+            self._full_screen(False)
+        elif self.find_edit.text():
+            self.find_edit.clear()
+            self._apply_filter()
+            self.table.setFocus(Qt.FocusReason.OtherFocusReason)
 
     # --------------------------------------------------------------- queue
     def _pick_files(self):
@@ -1191,12 +1721,16 @@ class MainWindow(QMainWindow):
         s = self.current_settings()
         return s.output_folder if s.output_mode == "folder" and os.path.isabs(s.output_folder) else None
 
+    def _list_editable(self) -> bool:
+        return self.thread is None and self.scanner is None
+
     def add_paths(self, paths):
         """Add files and folders. While a batch runs or a folder is being read, they wait their turn."""
         paths = [p for p in paths if p]
         if not paths:
             return
-        if self.thread is not None or self.scanner is not None:
+        self._remember_folders(paths)
+        if not self._list_editable():
             self.pending_paths.extend(paths)
             self.status_lbl.setText("These are added when the current work finishes.")
             return
@@ -1204,32 +1738,51 @@ class MainWindow(QMainWindow):
         sc.found.connect(self._add_found)
         sc.done.connect(self._scan_done)
         self.scanner = sc
+        self._scan_before = self._snapshot()
         self.status_lbl.setText("Looking for pictures...")
         self._update_buttons()
         threading.Thread(target=sc.run, name="scan", daemon=True).start()
 
+    @staticmethod
+    def _key(path) -> str:
+        return os.path.normcase(os.path.realpath(path))
+
+    @staticmethod
+    def _new_item(f: Path, root) -> dict:
+        """One picture of the list: what the row shows (disp, kind, size, status, detail) and the new
+        picture once it is converted (output)."""
+        return {"path": f, "root": root, "disp": str(f.relative_to(root.parent)) if root is not None else f.name,
+                "kind": cv.kind_of(f), "size": "...", "status": "Waiting", "detail": "", "output": ""}
+
+    def _fill_row(self, r: int, item: dict):
+        it = QTableWidgetItem(item["disp"])
+        it.setToolTip(str(item["path"]))
+        font = it.font()
+        font.setWeight(font.Weight.DemiBold)
+        it.setFont(font)
+        self.table.setItem(r, 0, it)
+        self.table.setItem(r, 1, QTableWidgetItem(item["kind"]))
+        self.table.setItem(r, 2, QTableWidgetItem(item["size"]))
+        st = QTableWidgetItem(item["status"])
+        st.setToolTip(item["detail"])
+        self.table.setItem(r, 3, st)
+        self._color_status(r)
+
     def _add_found(self, batch):
         new = []
+        match = self._matcher()
         self.table.setUpdatesEnabled(False)
         try:
             for f, root, key in batch:
                 if key in self.keys:
                     continue
                 self.keys.add(key)
+                item = self._new_item(f, root)
+                self.items.append(item)
                 row = self.table.rowCount()
                 self.table.insertRow(row)
-                disp = str(f.relative_to(root.parent)) if root is not None else f.name
-                it = QTableWidgetItem(disp)
-                it.setToolTip(str(f))
-                font = it.font()
-                font.setWeight(font.Weight.DemiBold)
-                it.setFont(font)
-                self.table.setItem(row, 0, it)
-                self.table.setItem(row, 1, QTableWidgetItem(cv.kind_of(f)))
-                self.table.setItem(row, 2, QTableWidgetItem("..."))
-                self.table.setItem(row, 3, QTableWidgetItem("Waiting"))
-                self._color_status(row)
-                self.items.append({"path": f, "root": root})
+                self._fill_row(row, item)
+                self.table.setRowHidden(row, not match(item))
                 new.append((row, f))
         finally:
             self.table.setUpdatesEnabled(True)
@@ -1239,10 +1792,18 @@ class MainWindow(QMainWindow):
 
     def _scan_done(self, total):
         self.scanner = None
+        before, self._scan_before = self._scan_before, None
+        added = len(self.items) - len(before) if before is not None else 0
+        if added > 0:
+            self.history.push(f"add {plural(added, 'file')}", before)
+            self._set_sort(-1)          # new rows go at the end, so the list is no longer in order
+            self._list_changed()
         self._update_buttons()
         self._update_head()
         if total == 0:
             self.status_lbl.setText("No pictures EF Image Tool can open were found there.")
+        elif added == 0:
+            self.status_lbl.setText("Those pictures are already in the list.")
         if self.pending_paths:
             paths, self.pending_paths = self.pending_paths, []
             self.add_paths(paths)
@@ -1274,22 +1835,38 @@ class MainWindow(QMainWindow):
         threading.Thread(target=run, name="probe", daemon=True).start()
 
     def _set_size(self, row, text):
+        if 0 <= row < len(self.items):
+            self.items[row]["size"] = text
         it = self.table.item(row, 2)
         if it is not None:
             it.setText(text)
 
     def _update_head(self):
         n = len(self.items)
+        if n == 0 and self.find_edit.text():
+            self.find_edit.blockSignals(True)
+            self.find_edit.clear()       # an empty list never hides the next pictures behind an old search
+            self.find_edit.blockSignals(False)
         kinds = []
         for i in self.items:
-            k = cv.kind_of(i["path"])
-            if k not in kinds:
-                kinds.append(k)
+            if i["kind"] not in kinds:
+                kinds.append(i["kind"])
         extra = f" ({', '.join(kinds[:6])}{'...' if len(kinds) > 6 else ''})" if kinds else ""
-        self.queue_head.setText(f"Queue · {plural(n, 'file')}{extra}".upper())
-        self.table.setVisible(n > 0)
-        self.empty_lbl.setVisible(n == 0)
-        if self.thread is None and self.scanner is None:
+        finding = self.find_edit.text().strip()
+        shown = sum(not self.table.isRowHidden(r) for r in range(n)) if finding else n
+        head = f"Queue · {plural(n, 'file')}{extra}" + (f" · {shown:,} shown" if finding else "")
+        self.queue_head.setText(head.upper())
+        self.find_edit.setVisible(n > 0)
+        show_table = n > 0 and shown > 0
+        if n and not shown:
+            self.empty_lbl.setText(f"Nothing in the list matches “{finding}”. "
+                                   f"Press Esc to see all {plural(n, 'file')}.")
+        else:
+            self.empty_lbl.setText("No pictures yet. Drop them on this window, use Add files... or paste them "
+                                   "with Ctrl+V.")
+        self.table.setVisible(show_table)
+        self.empty_lbl.setVisible(not show_table)
+        if self._list_editable():
             self.status_lbl.setText(f"{plural(n, 'file')} ready." if n else "Add pictures to get started.")
         self._update_buttons()
 
@@ -1302,19 +1879,142 @@ class MainWindow(QMainWindow):
         it.setIcon(self._dots[key] if key else QIcon())
         it.setForeground(theme.qcolor(c["text-mute"] if it.text() in self.QUIET_STATUS else c["text-soft"]))
 
-    def _remove_rows(self, rows):
-        for r in sorted(set(rows), reverse=True):
+    # ----------------------------------------------------- find and sort
+    def _matcher(self):
+        """A test for "does this picture match the words in the Find box" (all of them, any case)."""
+        words = self.find_edit.text().lower().split()
+        if not words:
+            return lambda _item: True
+        return lambda i: all(w in f"{i['disp']} {i['kind']} {i['status']}".lower() for w in words)
+
+    def _apply_filter(self):
+        self._find_timer.stop()
+        match = self._matcher()
+        self.table.setUpdatesEnabled(False)
+        try:
+            for r, item in enumerate(self.items):
+                self.table.setRowHidden(r, not match(item))
+        finally:
+            self.table.setUpdatesEnabled(True)
+        self._update_head()
+
+    def _focus_find(self):
+        if not self.items:
+            self.show_message("The list is empty. Add pictures first.")
+            return
+        self.find_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.find_edit.selectAll()
+
+    @staticmethod
+    def _natural(text: str):
+        """Sort key that puts IMG_2 before IMG_10, as File Explorer does."""
+        return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", text.casefold())]
+
+    @staticmethod
+    def _pixels(size: str) -> int:
+        nums = re.findall(r"\d[\d,]*", size)
+        return int(nums[0].replace(",", "")) * int(nums[1].replace(",", "")) if len(nums) >= 2 else -1
+
+    def _set_sort(self, col, order=Qt.SortOrder.AscendingOrder):
+        self._sort = (col, order)
+        self.table.horizontalHeader().setSortIndicator(col, order)
+
+    def _sort_by(self, col):
+        if not self._list_editable():
+            self._set_sort(*self._sort)
+            self.show_message("The list can be sorted when the current work is finished.")
+            return
+        asc, desc = Qt.SortOrder.AscendingOrder, Qt.SortOrder.DescendingOrder
+        order = desc if self._sort == (col, asc) else asc
+        keys = (lambda i: self._natural(i["disp"]), lambda i: i["kind"], lambda i: self._pixels(i["size"]),
+                lambda i: i["status"])
+        self.items.sort(key=keys[col], reverse=order == desc)
+        self._set_sort(col, order)
+        self._render()
+        self._list_changed()
+
+    # ------------------------------------------------------ undo and redo
+    def _snapshot(self) -> list:
+        return [dict(i) for i in self.items]
+
+    def _render(self):
+        """Show self.items in the table again, after Undo, Redo, sorting or bringing a list back."""
+        self._stop_probes_all()
+        match = self._matcher()
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(self.items))
+            for r, item in enumerate(self.items):
+                self._fill_row(r, item)
+                self.table.setRowHidden(r, not match(item))
+        finally:
+            self.table.setUpdatesEnabled(True)
+        self.keys = {self._key(i["path"]) for i in self.items}
+        self._update_head()
+        pending = [(r, i["path"]) for r, i in enumerate(self.items) if i["size"] == "..."]
+        if pending:
+            self._probe(pending)
+
+    def _restore(self, items):
+        """Show a list kept for Undo or Redo. Each picture keeps its latest result: a row put back after a
+        batch shows what the batch did to it."""
+        latest = {self._key(i["path"]): i for i in self.items}
+        self.items = [dict(latest.get(self._key(i["path"]), i)) for i in items]
+        self._set_sort(-1)
+        self._render()
+        self._list_changed()
+
+    def undo(self):
+        if not self._list_editable():
+            self.show_message("Wait until the current work is finished.")
+            return
+        label = self.history.undo_label
+        items = self.history.undo(self._snapshot())
+        if items is None:
+            self.show_message("Nothing to undo.")
+            return
+        self._restore(items)
+        self.show_message(f"Undone: {label}.")
+
+    def redo(self):
+        if not self._list_editable():
+            self.show_message("Wait until the current work is finished.")
+            return
+        label = self.history.redo_label
+        items = self.history.redo(self._snapshot())
+        if items is None:
+            self.show_message("Nothing to redo.")
+            return
+        self._restore(items)
+        self.show_message(f"Redone: {label}.")
+
+    # ----------------------------------------------- remove, copy and paste
+    def _selected_rows(self) -> list[int]:
+        """The selected rows the person can see (rows hidden by Find are never acted on)."""
+        return sorted({i.row() for i in self.table.selectionModel().selectedRows()
+                       if not self.table.isRowHidden(i.row())})
+
+    def _remove_rows(self, rows, verb="remove"):
+        rows = sorted(set(rows), reverse=True)
+        if not rows:
+            return
+        before = self._snapshot()
+        for r in rows:
             item = self.items.pop(r)
-            self.keys.discard(os.path.normcase(os.path.realpath(item["path"])))
+            self.keys.discard(self._key(item["path"]))
             self.table.removeRow(r)
+        self.history.push(f"{verb} {plural(len(rows), 'file')}", before)
         self._stop_probes()
         self._update_head()
+        self._list_changed()
+        if verb == "remove":
+            self.show_message(f"Removed {plural(len(rows), 'file')} from the list. Ctrl+Z puts them back.")
 
     def _stop_probes(self):
         """Row numbers change when rows are removed: stop the probes and re-probe what is left."""
         self._stop_probes_all()
-        pending = [(r, self.items[r]["path"]) for r in range(self.table.rowCount())
-                   if self.table.item(r, 2) and self.table.item(r, 2).text() == "..."]
+        pending = [(r, i["path"]) for r, i in enumerate(self.items) if i["size"] == "..."]
         if pending:
             QTimer.singleShot(200, lambda: self._probe(pending))
 
@@ -1324,36 +2024,95 @@ class MainWindow(QMainWindow):
         self.probe_threads = []
 
     def _remove_selected(self):
-        if self.thread is None and self.scanner is None:
-            self._remove_rows([i.row() for i in self.table.selectionModel().selectedRows()])
+        if not self._list_editable():
+            self.show_message("Wait until the current work is finished.")
+            return
+        rows = self._selected_rows()
+        if rows:
+            self._remove_rows(rows)
+        else:
+            self.show_message("Select the pictures to remove first.")
+
+    def _select_all(self):
+        if self.items:
+            self.table.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            self.table.selectAll()
+
+    def copy_rows(self) -> int:
+        """Copy the full paths of the selected pictures, one a line, for any other app (or Paste here)."""
+        rows = self._selected_rows()
+        if not rows:
+            self.show_message("Select pictures in the list first.")
+            return 0
+        QApplication.clipboard().setText("\n".join(str(self.items[r]["path"]) for r in rows))
+        self.show_message(f"Copied the {'path' if len(rows) == 1 else 'paths'} of {plural(len(rows), 'file')}.")
+        return len(rows)
+
+    def cut_rows(self):
+        if not self._list_editable():
+            self.show_message("Wait until the current work is finished.")
+            return
+        rows = self._selected_rows()
+        if self.copy_rows():
+            self._remove_rows(rows, verb="cut")
+            paths = "its path is" if len(rows) == 1 else "their paths are"
+            self.show_message(f"Cut {plural(len(rows), 'file')}: {paths} copied. Ctrl+Z puts them back.")
+
+    def paste_files(self):
+        """Add pictures and folders copied in File Explorer, or paths copied as text (one a line)."""
+        md = QApplication.clipboard().mimeData()
+        paths = []
+        if md is not None and md.hasUrls():
+            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+        elif md is not None and md.hasText():
+            for line in md.text().splitlines()[:10000]:
+                p = line.split("\t")[0].strip().strip('"')
+                if p and os.path.isabs(p) and os.path.exists(p):
+                    paths.append(p)
+        if paths:
+            self.add_paths(paths)
+        elif md is not None and md.hasImage():
+            self.show_message("To add a copied picture, save it as a file first, then paste or drop the file.")
+        else:
+            self.show_message("Nothing to paste. Copy pictures or folders in File Explorer, then paste them here.")
+
+    def drag_paths(self) -> list[Path]:
+        """What dragging the selected rows out gives: the new picture of a converted row, else the original."""
+        out = []
+        for r in self._selected_rows():
+            i = self.items[r]
+            new = Path(i["output"]) if i["status"] == "Done" and i["output"] else None
+            out.append(new if new is not None and new.exists() else i["path"])
+        return out
 
     def _table_menu(self, pos):
-        rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
+        rows = self._selected_rows()
         if not rows:
             return
         m = QMenu(self)
-        a1 = m.addAction("Open picture")
-        a2 = m.addAction("Show in folder")
-        a4 = m.addAction("Show error details...") if any(
-            self.table.item(r, 3).text() == "Error" for r in rows) else None
+        a_open = m.addAction("Open picture")
+        a_show = m.addAction("Show in folder")
+        done = [r for r in rows if self.items[r]["status"] == "Done" and self.items[r]["output"]]
+        a_new = m.addAction("Show the new picture in its folder") if done else None
+        failed = [r for r in rows if self.items[r]["status"] == "Error"]
+        a_err = m.addAction("Show error details...") if failed else None
         m.addSeparator()
-        a3 = m.addAction("Remove from the list")
-        a3.setEnabled(self.thread is None and self.scanner is None)
+        m.addAction(self.acts["copy"])
+        m.addAction(self.acts["remove"])
         act = m.exec(self.table.viewport().mapToGlobal(pos))
         m.deleteLater()   # a menu with a parent would otherwise stay in memory until the window closes
         if act is None:
             return
-        if act == a1:
+        if act is a_open:
             self._open_item(rows[0])
-        elif act == a2:
+        elif act is a_show:
             self._show_in_folder(self.items[rows[0]]["path"])
-        elif act == a3:
-            self._remove_rows(rows)
-        elif a4 is not None and act == a4:
-            msgs = [f"{self.table.item(r, 0).text()}: {self.table.item(r, 3).toolTip()}"
-                    for r in rows if self.table.item(r, 3).text() == "Error"]
+        elif a_new is not None and act is a_new:
+            self._show_in_folder(Path(self.items[done[0]]["output"]))
+        elif a_err is not None and act is a_err:
+            msgs = [f"{self.items[r]['disp']}: {self.items[r]['detail']}" for r in failed]
             tell(self, "Why these could not be converted",
-                 "\n\n".join(msgs) + "\n\nThe full details are in the log (About... > Open log folder).")
+                 "\n\n".join(msgs) + "\n\nThe full details are in the log (Help > Open log folder).")
 
     @staticmethod
     def _show_in_folder(path: Path):
@@ -1364,17 +2123,111 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
     def _open_item(self, row):
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.items[row]["path"])))
+        if 0 <= row < len(self.items):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.items[row]["path"])))
 
     def _clear(self):
-        if self.thread is None and self.scanner is None:
-            self._stop_probes_all()
-            self.table.setRowCount(0)
-            self.items.clear()
-            self.keys.clear()
-            self.bar.setValue(0)
-            self.last_out = ""
-            self._update_head()
+        if not self._list_editable():
+            self.show_message("Wait until the current work is finished.")
+            return
+        if not self.items:
+            return
+        before = self._snapshot()
+        self._stop_probes_all()
+        self.table.setRowCount(0)
+        self.items.clear()
+        self.keys.clear()
+        self.bar.setValue(0)
+        self.history.push("clear the list", before)
+        self._update_head()
+        self._list_changed()
+        self.show_message("Cleared the list. Ctrl+Z puts it back.")
+
+    # ------------------------------------------- recent folders and CSV
+    def _remember_folders(self, paths):
+        folders = []
+        for p in paths[:50]:
+            d = os.path.normpath(p if os.path.isdir(p) else os.path.dirname(p))
+            if d and d != "." and os.path.normcase(d) not in {os.path.normcase(x) for x in folders}:
+                folders.append(d)
+        if folders:
+            seen = {os.path.normcase(x) for x in folders}
+            self.cfg["recent"] = (folders + [r for r in self.cfg["recent"]
+                                             if os.path.normcase(r) not in seen])[:RECENT_MAX]
+            save_config(self.cfg)
+
+    def _fill_recent(self):
+        m = self.recent_menu
+        m.clear()
+        if not self.cfg["recent"]:
+            a = m.addAction("No folders yet")
+            a.setEnabled(False)
+            a.setToolTip("Folders you add pictures from show here.")
+            return
+        for n, folder in enumerate(self.cfg["recent"], 1):
+            shown = folder if len(folder) <= 72 else f"{folder[:30]}…{folder[-40:]}"
+            a = m.addAction(f"&{n} {shown.replace('&', '&&')}" if n < 10 else shown.replace("&", "&&"))
+            a.setToolTip(folder)
+            a.triggered.connect(lambda _=False, d=folder: self._open_recent(d))
+        m.addSeparator()
+        m.addAction("&Clear recent folders").triggered.connect(lambda _=False: self._clear_recent())
+
+    def _open_recent(self, folder):
+        if os.path.isdir(folder):
+            self.add_paths([folder])
+        else:
+            self.cfg["recent"] = [r for r in self.cfg["recent"] if r != folder]
+            save_config(self.cfg)
+            self.show_message("That folder is not there anymore, so it was taken off Recent folders.")
+
+    def _clear_recent(self):
+        self.cfg["recent"] = []
+        save_config(self.cfg)
+        self.show_message("Recent folders cleared.")
+
+    def _save_csv(self):
+        if not self.items:
+            self.show_message("The list is empty. Add pictures first.")
+            return
+        start = os.path.join(self.cfg.get("last_dir", "") or str(Path.home()), "EF Image Tool list.csv")
+        path, _ = QFileDialog.getSaveFileName(self, "Save the list as CSV", start, "CSV files (*.csv)")
+        if not path:
+            return
+        try:
+            write_csv(Path(path), self.items)
+        except OSError as e:
+            tell(self, "The list could not be saved",
+                 f"{e.strerror or e}. Choose another folder or name and try again.")
+            return
+        self.status_lbl.setText(f"Saved the list of {plural(len(self.items), 'file')} to {path}")
+        self.show_message("Saved.")
+
+    # ---------------------------------------------------- crash recovery
+    def _list_changed(self):
+        self._session_timer.start()
+
+    def _save_session(self):
+        if self.items:
+            session.save(SESSION_FILE, self.items)
+        else:
+            session.discard(SESSION_FILE)
+
+    def _restore_session(self):
+        """A list.json left behind means the app did not close normally: bring that list back."""
+        items, missing = session.load(SESSION_FILE)
+        if not items:
+            session.discard(SESSION_FILE)
+            return
+        self.items = items
+        self._render()
+        self.history.push("bring back the list", [])
+        gone = (f" {plural(missing, 'picture')} from it {'is' if missing == 1 else 'are'} no longer there."
+                if missing else "")
+        self.status_lbl.setText(f"EF Image Tool did not close normally last time, so its list of "
+                                f"{plural(len(items), 'picture')} is back.{gone} To start with an empty list, "
+                                "choose Edit > Undo.")
+        log.info("Brought back a list of %d pictures from a session that did not close (%d missing)",
+                 len(items), missing)
 
     # ---------------------------------------------------------------- run
     def _browse_out(self):
@@ -1385,19 +2238,42 @@ class MainWindow(QMainWindow):
 
     def _update_buttons(self):
         running, scanning = self.thread is not None, self.scanner is not None
-        can_start = bool(self.items) and not running and not scanning
-        self.btn_start.setEnabled(can_start)
-        self.btn_start.setToolTip("" if can_start else
-                                  "A batch is running." if running else
-                                  "Wait until the list is ready." if scanning else "Add pictures first.")
-        self.btn_clear.setEnabled(not running and not scanning and bool(self.items))
-        self.btn_cancel.setEnabled(running and not (self.worker and self.worker.cancel))
-        self.btn_open_out.setEnabled(bool(self.last_out) and not running)
-        for b in (self.btn_add_files, self.btn_add_folder):
-            b.setEnabled(not running)
+        busy = running or scanning
+        has = bool(self.items)
+        wait = "Wait until the batch finishes." if running else "Wait until the list is ready."
+        empty = "The list is empty. Add pictures first."
+        can_start = has and not busy
+        start_off = "A batch is running." if running else wait if scanning else "Add pictures first."
+        for b in (self.btn_start, self.btn_start2):
+            self._tip(b, can_start, "Convert the pictures in the list (Ctrl+Enter)", start_off)
+        self._tip(self.btn_clear, has and not busy, "Take every picture off the list. Ctrl+Z puts them back.",
+                  wait if busy else "The list is already empty.")
+        stopping = bool(self.worker and self.worker.cancel)
+        self._tip(self.btn_cancel, running and not stopping, "Stop after the pictures being converted now",
+                  "Already stopping." if stopping else "Nothing is being converted now.")
+        self._tip(self.btn_open_out, bool(self.last_out) and not running, f"Open {self.last_out}",
+                  "Wait until the batch finishes." if running else
+                  "Convert pictures first. This then opens the folder they went to.")
+        if not self.acts:
+            return
+        A = self.acts
+        self._tip(A["convert"], can_start, "", start_off)
+        self._tip(A["stop"], running and not stopping, "", "Nothing is being converted now.")
+        self._tip(A["open_out"], bool(self.last_out) and not running, self.last_out,
+                  self.btn_open_out.toolTip())
+        self._tip(A["save_csv"], has, "", empty)
+        self._tip(A["clear"], has and not busy, "", self.btn_clear.toolTip())
+        for key in ("cut", "remove"):
+            self._tip(A[key], has and not busy, "", wait if busy else empty)
+        for key in ("copy", "select_all", "find"):
+            self._tip(A[key], has, "", empty)
+        for key, label, none in (("undo", self.history.undo_label, "Nothing to undo."),
+                                 ("redo", self.history.redo_label, "Nothing to redo.")):
+            A[key].setText(f"&{key.capitalize()} {label}" if label else f"&{key.capitalize()}")
+            self._tip(A[key], bool(label) and not busy, "", wait if busy and label else none)
 
     def _start(self):
-        if not self.items or self.thread is not None or self.scanner is not None:
+        if not self.items or not self._list_editable():
             return
         s = self.current_settings()
         out_root = ""
@@ -1420,6 +2296,7 @@ class MainWindow(QMainWindow):
         save_config(self.cfg)
         jobs = []
         for r, it in enumerate(self.items):
+            it.update(status="Waiting", detail="", output="")
             self.table.item(r, 3).setText("Waiting")
             self.table.item(r, 3).setToolTip("")
             self._color_status(r)
@@ -1436,6 +2313,7 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self._on_finished)
         self.status_lbl.setText(f"0 of {len(jobs):,}")
         self._update_buttons()
+        self._list_changed()
         self.thread.start()
 
     def _cancel(self):
@@ -1444,17 +2322,25 @@ class MainWindow(QMainWindow):
             self.status_lbl.setText("Stopping after the pictures being converted now...")
             self._update_buttons()
 
-    def _on_status(self, row, status, detail):
+    def _on_status(self, row, status, detail, output):
+        if not 0 <= row < len(self.items):
+            return
+        item = self.items[row]
+        item.update(status=status, detail=detail, output=output if status == "Done" else "")
         it = self.table.item(row, 3)
         if it:
             it.setText(status)
             it.setToolTip(detail)
             self._color_status(row)
+        if self.find_edit.text().strip():
+            self.table.setRowHidden(row, not self._matcher()(item))
 
     def _on_progress(self, done, total, skipped, errors):
         self.bar.setValue(done)
         if self.worker is not None and not self.worker.cancel:
             self.status_lbl.setText(f"{done:,} of {total:,} · {skipped:,} skipped · {plural(errors, 'error')}")
+        if not self._session_timer.isActive():
+            self._session_timer.start()     # during a batch the list is kept at most every 1.5 seconds
 
     def _on_conflict(self, dest, remaining):
         if self.worker is None:
@@ -1468,23 +2354,43 @@ class MainWindow(QMainWindow):
         dlg.deleteLater()   # otherwise every question stays in memory until the window closes
         self.worker.provide_answer(choice, apply_all)
 
+    @staticmethod
+    def saved_text(bytes_in: int, bytes_out: int) -> str:
+        """How much space the new pictures save (or take) compared with their originals."""
+        if bytes_in <= 0 or bytes_out <= 0 or bytes_in == bytes_out:
+            return ""
+        size = lambda n: QLocale.system().formattedDataSize(  # noqa: E731
+            n, 1, QLocale.DataSizeFormat.DataSizeTraditionalFormat)
+        diff = bytes_in - bytes_out
+        if diff > 0:
+            pct = round(100 * diff / bytes_in)
+            return f"The new pictures take {size(diff)} less space" + (f" ({pct}% smaller)." if pct else ".")
+        return f"The new pictures take {size(-diff)} more space than the originals."
+
     def _on_finished(self, ok, skipped, errors, cancelled, out_dir):
-        missing_heic = self.worker.missing_heic if self.worker is not None else 0
+        w = self.worker
+        missing_heic = w.missing_heic if w is not None else 0
+        saved = self.saved_text(w.bytes_in, w.bytes_out) if w is not None and ok else ""
         self.thread.quit()
         self.thread.wait()
         self.thread = None
         self.worker = None
         self.last_out = out_dir
-        word = "Canceled" if cancelled else "Finished"
-        self.status_lbl.setText(f"{word}: {ok:,} converted · {skipped:,} skipped · {plural(errors, 'error')}")
-        for r in range(self.table.rowCount()):
-            if self.table.item(r, 3).text() in ("Waiting", "Converting") and cancelled:
+        for r, item in enumerate(self.items):
+            if cancelled and item["status"] in ("Waiting", "Converting"):
+                item["status"] = "Canceled"
                 self.table.item(r, 3).setText("Canceled")
                 self._color_status(r)
+        self._update_head()
+        word = "Canceled" if cancelled else "Finished"
+        self.status_lbl.setText(f"{word}: {ok:,} converted · {skipped:,} skipped · {plural(errors, 'error')}"
+                                + (f". {saved}" if saved else ""))
         self._update_buttons()
+        self._list_changed()
         if self._closing:
             QTimer.singleShot(0, self.close)
             return
+        self._tell_done(ok, errors, cancelled, saved)
         if ok and not cancelled:
             self.show_message(f"Converted {plural(ok, 'picture')}.")
         if missing_heic:
@@ -1498,19 +2404,119 @@ class MainWindow(QMainWindow):
             paths, self.pending_paths = self.pending_paths, []
             self.add_paths(paths)
 
+    def _tell_done(self, ok, errors, cancelled, saved):
+        """A batch that ends while the window is in the background flashes its taskbar button and shows a
+        Windows notification. Nothing pops up over other apps."""
+        if self.isActiveWindow() and not self.isMinimized():
+            return
+        QApplication.alert(self)
+        text = f"{plural(ok, 'picture')} converted" + (f", {plural(errors, 'error')}" if errors else "") + "."
+        notify.toast(APP_USER_MODEL_ID, "Stopped converting" if cancelled else "Finished converting",
+                     f"{text} {saved}".strip())
+
     def _open_out(self):
         if self.last_out:
             QDesktopServices.openUrl(QUrl.fromLocalFile(self.last_out))
 
+    # ------------------------------------------------------------ updates
+    def maybe_check_updates(self):
+        """The once-a-day check, if it is on in Settings."""
+        if self.cfg["check_updates"] and time.time() - self.cfg.get("update_checked", 0) > UPDATE_EVERY:
+            self.check_updates(manual=False)
+
+    def check_updates(self, manual=True):
+        if self._update_busy:
+            if manual:
+                self.show_message("Already checking for updates...")
+            return
+        self._update_busy = True
+        if manual:
+            self.show_message("Checking for updates...")
+        bridge = self._updates
+
+        def run():
+            try:
+                rel, problem = updates.latest(APP_VERSION), ""
+            except Exception as e:  # noqa: BLE001 - an update check never stops the app
+                rel, problem = None, str(e) or type(e).__name__
+                log.info("The update check did not work: %s", problem)
+            with contextlib.suppress(RuntimeError):   # the window is already gone
+                bridge.done.emit(rel, problem, manual)
+        threading.Thread(target=run, name="update-check", daemon=True).start()
+
+    def _on_update_result(self, rel, _problem, manual):
+        self._update_busy = False
+        if rel is None:
+            if manual:
+                tell(self, "Could not check for updates",
+                     "EF Image Tool could not reach GitHub. Check that this PC is online, then try again "
+                     "with Help > Check for updates.")
+            return
+        self.cfg["update_checked"] = time.time()
+        save_config(self.cfg)
+        if updates.is_newer(rel.version, APP_VERSION):
+            self._release = rel
+            self.update_lbl.setText(f"EF Image Tool {rel.version} is out. You have {APP_VERSION}.")
+            self.update_wrap.show()
+        elif manual:
+            tell(self, "You have the latest version", f"EF Image Tool {APP_VERSION} is the newest version.")
+
+    def _download_update(self):
+        if self._release:
+            QDesktopServices.openUrl(QUrl(self._release.installer or self._release.page))
+            self.show_message("Run the installer when it has downloaded. Your settings and presets stay.", 5)
+
+    def _open_release_page(self):
+        if self._release:
+            QDesktopServices.openUrl(QUrl(self._release.page))
+
+    def _hide_update_bar(self):
+        self.update_wrap.hide()
+
     # -------------------------------------------------------------- misc
     def _donate(self):
         QDesktopServices.openUrl(QUrl(DONATE_URL))
+
+    def open_log_folder(self):
+        folder = log_dir(APP_NAME)
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _open_licenses(self):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(resource("THIRD-PARTY-NOTICES.txt")))
+
+    def _show_shortcuts(self):
+        dlg = ShortcutsDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
+
+    def diagnostics(self) -> str:
+        """What Help > Report a problem offers to copy: versions, settings and the pictures that failed."""
+        failed = [i for i in self.items if i["status"] == "Error"]
+        system = (f"Windows {platform.release()} (build {platform.version()}), {platform.machine()}"
+                  if sys.platform == "win32" else platform.platform())
+        lines = [f"{APP_NAME} {APP_VERSION}", f"System: {system}",
+                 f"HEIC through Windows: {winheic.status() or 'still checking'}",
+                 f"RAW support: {'on' if cv.RAW_OK else 'off'}",
+                 f"Look: {self.cfg['theme']}, text size: {self.cfg['text_size']}",
+                 f"Pictures in the list: {len(self.items):,}, {plural(len(failed), 'error')}",
+                 "Log folder: %LOCALAPPDATA%\\EF Image Tool\\logs"]
+        if failed:
+            lines.append("Pictures that could not be converted (the last 10):")
+            lines += [f"  {i['disp']}: {i['detail']}" for i in failed[-10:]]
+        return "\n".join(lines)
+
+    def _report(self):
+        dlg = ReportDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
 
     def _about(self):
         box = QMessageBox(self)
         box.setWindowTitle(APP_NAME)
         box.setIconPixmap(self._logo_pixmap(self.cfg["theme"] == "light"))
         box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         box.setText(f"{APP_NAME} {APP_VERSION}")
         heic = winheic.status() or "checking whether they work on this PC"
         raw = "on" if cv.RAW_OK else "off"
@@ -1529,11 +2535,9 @@ class MainWindow(QMainWindow):
         clicked = box.clickedButton()
         box.deleteLater()
         if clicked is logs:
-            folder = log_dir(APP_NAME)
-            folder.mkdir(parents=True, exist_ok=True)
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+            self.open_log_folder()
         elif clicked is lic:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(resource("THIRD-PARTY-NOTICES.txt")))
+            self._open_licenses()
 
     def closeEvent(self, e):
         if self.thread is not None:
@@ -1553,19 +2557,39 @@ class MainWindow(QMainWindow):
         if self.scanner is not None:
             self.scanner.stop = True
         self._stop_probes_all()
+        for t in (self._session_timer, self._settings_timer):
+            t.stop()
         self.cfg["last"] = self.current_settings().to_dict()
         self.cfg["window"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+        self.cfg["split"] = bytes(self.split.saveState().toBase64()).decode("ascii")
         save_config(self.cfg)
+        session.discard(SESSION_FILE)    # a normal close: the next start begins with an empty list
         if self.primary is not None:
             self.primary.close()
         super().closeEvent(e)
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls():
+        if e.mimeData().hasUrls() and e.source() is None:   # not rows dragged out of the list itself
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        self.add_paths([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
+        if e.source() is None:
+            self.add_paths([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
+
+
+def write_csv(path: Path, items) -> None:
+    """The list as a CSV file that Excel opens as it is (UTF-8 with a byte order mark). A cell that Excel
+    would read as a formula (a name starting with =, +, - or @) is written as text."""
+    def cell(v) -> str:
+        v = str(v)
+        return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["File", "Folder", "Type", "Size", "Status", "Details", "New file"])
+        for i in items:
+            p = Path(i["path"])
+            w.writerow([cell(x) for x in (p.name, p.parent, i["kind"], "" if i["size"] == "..." else i["size"],
+                                          i["status"], i["detail"], i["output"])])
 
 
 # --------------------------------------------------------------- self-test
@@ -1590,6 +2614,17 @@ def selftest(args):
         ok, line = _selftest_windows_decoder(src)
         bad += not ok
         report.append(line)
+        ok, line = _selftest_notification_bindings()
+        bad += not ok
+        report.append(line)
+    try:   # the update check needs secure connections (no connection is made here)
+        import ssl
+        ctx = ssl.create_default_context()
+        report.append(f"OK   Update check: secure connections ready ({ssl.OPENSSL_VERSION}, "
+                      f"{len(ctx.get_ca_certs()) if sys.platform == 'win32' else 'n/a'} certificates)")
+    except Exception as e:  # noqa: BLE001 - every failure is listed in the report
+        bad += 1
+        report.append(f"FAIL Update check: {e!r}")
     for f, root in cv.scan([src], True):
         if f.suffix.lower() in winheic.HEIF_EXTS and sys.platform != "win32":
             report.append(f"SKIP {f.name}: HEIC photos are decoded by Windows, and this is not Windows")
@@ -1640,6 +2675,24 @@ def _selftest_windows_decoder(src: Path):
         return False, f"FAIL Windows decoder: {e!r}"
 
 
+def _selftest_notification_bindings():
+    """The Windows notification bindings must be in the program and work: build a notification's text
+    (nothing is shown). Returns (passed, report line)."""
+    def build():
+        from winrt.windows.data.xml.dom import XmlDocument
+        from winrt.windows.ui.notifications import ToastNotification
+        doc = XmlDocument()
+        doc.load_xml("<toast><visual><binding template='ToastGeneric'><text>Self-test</text></binding>"
+                     "</visual></toast>")
+        ToastNotification(doc)
+        return doc.get_xml()
+    try:
+        xml = winheic._run(build)
+        return "Self-test" in xml, f"{'OK  ' if 'Self-test' in xml else 'FAIL'} Windows notifications: bindings work"
+    except Exception as e:  # noqa: BLE001 - every failure is listed in the report
+        return False, f"FAIL Windows notifications: {e!r}"
+
+
 def main(paths=None, primary=None):
     """Show the window. paths: files from the command line. primary: the single-instance listener
     from launcher.py (None when the app runs without hand-off)."""
@@ -1664,6 +2717,7 @@ def main(paths=None, primary=None):
     w.show()
     if paths:
         QTimer.singleShot(150, lambda: w.add_paths(paths))
+    QTimer.singleShot(5000, w.maybe_check_updates)   # after the window is up, so it never slows the start
     sys.exit(app.exec())
 
 

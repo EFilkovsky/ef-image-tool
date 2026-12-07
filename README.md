@@ -1,13 +1,16 @@
 # EF Image Tool
 
-Current version: **1.0.2**
+Current version: **1.0.3**
 
 Free Windows desktop app by Eyal Filkovsky ([eyalf.com](https://www.eyalf.com/)) that converts pictures between formats and resizes them in batches. Opens JPG, PNG, BMP, GIF, WebP, TIFF, ICO, HEIC/HEIF (through Windows' own extensions, see below), AVIF and most camera RAW formats. Saves as JPG, PNG, BMP, GIF, WebP, TIFF or ICO. Resizing always keeps proportions. Originals are never changed or replaced.
 
 ## Layout
 
 - `app/launcher.py` – starts the app; hands files to a copy that is already open
-- `app/main.py` – the window (PySide6 / Qt), settings, presets and the self-test
+- `app/main.py` – the window (PySide6 / Qt): menus, list, settings, presets and the self-test
+- `app/history.py` – Undo and Redo for the list; `app/session.py` – keeps the list on disk so a crash never loses it
+- `app/updates.py` – asks GitHub whether a newer version is out (once a day, can be turned off in Settings)
+- `app/notify.py` – the Windows notification when a batch ends while the window is in the background
 - `app/converter.py` – the conversion and resize engine (Pillow, rawpy)
 - `app/winheic.py` – HEIC and HEIF photos, decoded by Windows itself (PyWinRT); reads their photo details
 - `app/errors.py` – the error with a plain sentence that the converter and the HEIC reader share
@@ -50,8 +53,13 @@ EF Image Tool ships no HEIF or HEVC code. Windows decodes HEIC and HEIF photos w
 
 ## Where things are kept
 
-- Settings and presets: `%APPDATA%\EF Image Tool\settings.json` (with `settings.bak.json`, the last good copy)
-- Log: `%LOCALAPPDATA%\EF Image Tool\logs\ef-image-tool.log` (About... > Open log folder)
+- Settings, presets and recent folders: `%APPDATA%\EF Image Tool\settings.json` (with `settings.bak.json`, the last good copy)
+- The list while the app is open: `%LOCALAPPDATA%\EF Image Tool\list.json`, removed when the app closes normally; if it is there at the next start, the list comes back
+- Log: `%LOCALAPPDATA%\EF Image Tool\logs\ef-image-tool.log` (Help > Open log folder)
+
+## Network
+
+The app works offline. Its only connection is the update check: once a day (or from Help > Check for updates) it asks GitHub's public API for the number of the latest release, sending the app's name and version and nothing else. Settings > Updates turns the daily check off.
 
 ## Limits
 

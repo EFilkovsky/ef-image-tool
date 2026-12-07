@@ -25,7 +25,7 @@ PyInstaller 6.22.3 ........ the starter program inside EF Image Tool.exe: GPL v2
     exception, which allows distributing programs built with it under any license (licenses\pyinstaller)
 PyWinRT 4.2.1 (winrt-runtime and the winrt-Windows.* namespace packages) .. MIT License
     (licenses\winrt-runtime and one folder per namespace package). It lets the app ask Windows to decode
-    HEIC and HEIF photos.
+    HEIC and HEIF photos and to show a notification when a batch ends.
 typing_extensions 4.16.0 .. Python Software Foundation License 2.0, the same license as Python
     (licenses\typing_extensions). PyWinRT uses it.
 Fraunces and Inter fonts .. SIL Open Font License 1.1 (licenses\OFL-1.1-Fraunces.txt, licenses\OFL-1.1-Inter.txt)

@@ -117,6 +117,20 @@ def system_high_contrast() -> bool:
         return False
 
 
+def system_text_size() -> str:
+    """The app's text size closest to Windows' "Text size" setting (Settings > Accessibility > Text size),
+    used until the person picks one in Settings."""
+    if os.name != "nt":
+        return "normal"
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Accessibility") as k:
+            factor = int(winreg.QueryValueEx(k, "TextScaleFactor")[0])   # 100 to 225 (%)
+    except (OSError, ValueError, TypeError):
+        return "normal"
+    return "extra_large" if factor >= 130 else "large" if factor >= 115 else "normal"
+
+
 def apply_motion(calm: bool):
     """Calm animations (on at first start) or the system's reduce-motion setting: menus, lists and tooltips
     open in place, with no slide or fade."""
@@ -217,6 +231,12 @@ def stylesheet(assets_dir: str, look: str, text_size: str = "normal", spacing: s
     pad_card_v, pad_card_h = sp["pad-card"]
     # The sheet: status colors mark dots and borders only in Light, and error words not in Dark either.
     danger_text = c["error"] if normalize_look(look) == "eyal" else c["text"]
+
+    def solid(over, under):  # a see-through color as it looks over another one, for parts outside the backdrop
+        a, b = qcolor(c[over]), qcolor(c[under])
+        k = a.alphaF()
+        return "#{:02x}{:02x}{:02x}".format(*(round(x * k + y * (1 - k)) for x, y in
+                                               ((a.red(), b.red()), (a.green(), b.green()), (a.blue(), b.blue()))))
 
     def unavailable(token):  # the sheet's "unavailable" state: 45 % opacity
         col = qcolor(c[token])
@@ -321,6 +341,21 @@ def stylesheet(assets_dir: str, look: str, text_size: str = "normal", spacing: s
     QMenu::item:disabled {{ color: {unavailable('text')}; }}
     QMenu::separator {{ height: 1px; background: {c['line']}; margin: {q(4)} 0; }}
     QToolTip {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['line']}; padding: {q(4)} {q(6)}; }}
+    QMenuBar {{ background: {solid('sidebar', 'page')}; color: {c['text']}; font-size: {q(13)};
+                  padding: {q(2)} {q(10)} 0; }}
+    QMenuBar::item {{ background: transparent; padding: {q(4)} {q(9)}; border-radius: {q(4)}; }}
+    QMenuBar::item:selected, QMenuBar::item:pressed {{ background: {c['selected-nav']}; color: {c['text']}; }}
+    QSplitter::handle {{ background: transparent; }}
+    QSplitter::handle:hover {{ background: {c['line']}; border-radius: {q(3)}; }}
+    QLabel#FieldNote {{ color: {c['text-mute']}; font-size: {q(12)}; }}
+    QLabel#FieldError {{ color: {danger_text}; font-size: {q(12)}; border-left: 2px solid {c['error']};
+                  padding-left: {q(6)}; }}
+    QLineEdit[error="true"] {{ border-color: {c['error']}; }}
+    QFrame#UpdateBar {{ background: {c['accent-tint']}; border: 1px solid {c['accent']}; border-radius: {q(8)}; }}
+    QPlainTextEdit {{ background: {c['deep']}; color: {c['text']}; border: 1px solid {c['line']};
+                  border-radius: {q(6)}; padding: {q(6)}; font-size: {q(12.5)};
+                  selection-background-color: {c['accent']}; selection-color: {c['on-accent']}; }}
+    QPlainTextEdit:focus {{ border: 2px solid {c['accent']}; }}
     """
 
 
