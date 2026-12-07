@@ -40,6 +40,7 @@ if ($env:EF_SIGN_COMMAND) {
 # Self-test: the built program converts tricky sample pictures to every format and checks nothing came out blank.
 Run python @('tests\make_samples.py', 'build\samples')
 $p = Start-Process -FilePath $exe -ArgumentList @('--selftest', 'build\samples', 'build\selftest-out') -Wait -PassThru
+Get-Content 'build\selftest-out\selftest.txt' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "selftest: $_" }
 if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode)). See build\selftest-out\selftest.txt" }
 
 $version = (& python -c "import sys; sys.path.insert(0, 'app'); from version import APP_VERSION; print(APP_VERSION)").Trim()
@@ -50,3 +51,10 @@ $isccArgs = @("/DAppVersion=$version")
 if ($env:EF_SIGN_COMMAND) { $isccArgs += @('/DSIGN', "/Sefsign=$($env:EF_SIGN_COMMAND)") }
 Run $iscc ($isccArgs + @('build\installer.iss'))
 Write-Host "Done: build\dist\EF-Image-Tool-Setup-$version.exe and build\dist\EF-Image-Tool-$version-portable.zip"
+# Sizes and checksums in the log, for the download page and for anyone who wants to check a download
+$installed = (Get-ChildItem -Path 'build\dist\EF Image Tool' -Recurse -File | Measure-Object -Property Length -Sum).Sum
+Write-Host ("Program folder: {0:N0} bytes ({1:N0} MB)" -f $installed, ($installed / 1MB))
+Get-ChildItem 'build\dist\*.exe', 'build\dist\*.zip' | ForEach-Object {
+    Write-Host ("{0}: {1:N0} bytes ({2:N1} MB), SHA-256 {3}" -f $_.Name, $_.Length, ($_.Length / 1MB),
+                (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())
+}
