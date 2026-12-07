@@ -201,8 +201,9 @@ def test_settings_panel_hides_and_convert_moves_under_the_list(app, win):
     assert win.split.sizes()[1] > 0 and not win.btn_start2.isVisibleTo(win)
     win.split.setSizes([900, 300])
     win._reset_split()
-    a, b = win.split.sizes()
-    assert abs(a / (a + b) - 135 / 235) < 0.08
+    total, b = sum(win.split.sizes()), win.split.sizes()[1]
+    want = max(round(total * 100 / 235), win.split.widget(1).minimumSizeHint().width())   # never below its minimum
+    assert abs(b - want) <= 4
 
 
 def test_list_comes_back_after_a_crash(app, tmp_path, monkeypatch):
@@ -358,8 +359,9 @@ def test_update_check_reads_githubs_answer():
                                    {"name": "EF-Image-Tool-Setup-1.0.4.exe", "browser_download_url":
                                     "https://github.com/EFilkovsky/ef-image-tool/releases/download/v1.0.4/"
                                     "EF-Image-Tool-Setup-1.0.4.exe"}]})
-    rel = updates.latest("1.0.3", opener=opener)
+    rel = updates.latest("1.0.3", opener=opener, arm=False)
     assert rel.version == "1.0.4" and rel.installer.endswith("EF-Image-Tool-Setup-1.0.4.exe")
+    assert updates.latest("1.0.3", opener=opener, arm=True).installer.endswith("Setup-1.0.4.exe")   # x64 fallback
     assert seen == {"ua": "EF-Image-Tool/1.0.3", "url": updates.LATEST_API}
     with pytest.raises(ValueError):
         updates.latest("1.0.3", opener=lambda req, timeout: _Answer({"message": "Not Found"}))

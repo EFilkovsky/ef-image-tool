@@ -24,10 +24,18 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ; Qt 6 needs Windows 10 version 1809 or later
 MinVersion=10.0.17763
+#ifdef ARM64
+; the Windows on ARM build (build_windows.ps1 passes /DARM64 when Python is ARM64)
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+OutputBaseFilename=EF-Image-Tool-Setup-{#AppVersion}-arm64
+#else
+; the x64 build also installs on Windows on ARM, which runs it through emulation
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputDir=dist
 OutputBaseFilename=EF-Image-Tool-Setup-{#AppVersion}
+#endif
+OutputDir=dist
 SetupIconFile=..\app\assets\app.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}

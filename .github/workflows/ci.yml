@@ -1,5 +1,6 @@
-# On every push: run the checks and build the Windows installer and portable zip on a clean Windows machine.
-# The results (installer, zip, self-test report) are on the run's page under Artifacts.
+# On every push: run the checks and build the Windows installer and portable zip on clean Windows machines,
+# one x64 and one Windows on ARM (arm64). The results (installer, zip, self-test report) are on the run's page
+# under Artifacts. The ARM build is new in 1.0.3: while it settles in, a failure there never fails the run.
 name: Check and build
 on:
   push:
@@ -9,26 +10,43 @@ permissions:
   contents: read
 jobs:
   windows:
-    runs-on: windows-latest
+    name: windows (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+          architecture: ${{ matrix.arch }}
           cache: pip
           cache-dependency-path: |
             requirements.txt
             requirements-build.txt
       - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
+        shell: pwsh
+        run: |
+          if (Get-Command choco -ErrorAction SilentlyContinue) { choco install innosetup --no-progress -y }
+          else {
+            Invoke-WebRequest https://jrsoftware.org/download.php/is.exe -OutFile "$env:RUNNER_TEMP\is.exe"
+            Start-Process "$env:RUNNER_TEMP\is.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait
+          }
       - name: Check, build, self-test and package
         shell: pwsh
         run: .\build\build_windows.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
-          name: ef-image-tool-${{ github.sha }}
+          name: ef-image-tool-${{ matrix.arch }}-${{ github.sha }}
           path: |
             build/dist/*.exe
             build/dist/*.zip
