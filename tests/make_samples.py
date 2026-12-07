@@ -2,6 +2,7 @@
 
 Usage: python tests/make_samples.py <new folder>
 """
+import shutil
 import sys
 from pathlib import Path
 
@@ -25,12 +26,16 @@ def make(folder: Path):
     frames[0].save(folder / "animated.gif", save_all=True, append_images=frames[1:], duration=120, loop=0)
     frames[0].save(folder / "pages.tiff", save_all=True, append_images=frames[1:])   # lost pages 2 and 3
     Image.fromarray(np.linspace(0.0, 1.0, 320 * 240, dtype=np.float32).reshape(240, 320)).save(folder / "float.tif")
-    try:
-        import pillow_heif
-        pillow_heif.register_heif_opener()
-        rgb.save(folder / "phone.heic", quality=80)
-    except Exception as e:  # noqa: BLE001 - HEIC samples are optional
-        print(f"No HEIC sample: {e}")
+    # Stored on its side with EXIF orientation 6 and a red corner at the stored top left: once turned upright
+    # (240 x 320) the red corner is at the top right. The self-test decodes it through Windows' own decoder.
+    side = Image.new("RGB", (320, 240), (30, 60, 160))
+    side.paste((220, 30, 30), (0, 0, 80, 60))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    side.save(folder / "rotated-6.jpg", quality=92, exif=exif.tobytes())
+    # A real HEIC photo, made once outside the app (see tests/data/README.md): Windows decodes it, or, where
+    # its HEIF and HEVC extensions are missing (GitHub's Windows Server), the self-test lists it as skipped.
+    shutil.copyfile(Path(__file__).resolve().parent / "data" / "sample.heic", folder / "phone.heic")
 
 
 if __name__ == "__main__":

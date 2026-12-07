@@ -2,6 +2,13 @@
 PySide6-Essentials==6.12.1
 shiboken6==6.12.1
 Pillow==13.0.0
-pillow-heif==1.9.0
 rawpy==0.28.0
 numpy==2.2.6
+# HEIC and HEIF photos are decoded by Windows' own HEIF and HEVC extensions, reached through PyWinRT (MIT).
+# These are Windows-only packages, so on other systems pip skips them and the checks still run.
+winrt-runtime==4.2.1; sys_platform == "win32"
+winrt-Windows.Foundation==4!10.0.28000.2957; sys_platform == "win32"
+winrt-Windows.Foundation.Collections==4!10.0.28000.2957; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging==4!10.0.28000.2957; sys_platform == "win32"
+winrt-Windows.Storage.Streams==4!10.0.28000.2957; sys_platform == "win32"
+typing_extensions==4.16.0; sys_platform == "win32"

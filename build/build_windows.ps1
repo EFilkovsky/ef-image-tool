@@ -22,6 +22,17 @@ Run python @('-m', 'PyInstaller', '--noconfirm', '--clean', '--distpath', 'build
 $exe = 'build\dist\EF Image Tool\EF Image Tool.exe'
 Copy-Item THIRD-PARTY-NOTICES.txt 'build\dist\EF Image Tool\'   # next to the exe, where people look
 
+# EF Image Tool ships no HEIF or HEVC code (Windows decodes HEIC photos). Stop if any file in the program
+# folder looks like one, and say what was checked so the build log shows the result either way.
+$progDir = (Resolve-Path 'build\dist\EF Image Tool').Path
+$files = @(Get-ChildItem -Path $progDir -Recurse -File | ForEach-Object { $_.FullName.Substring($progDir.Length + 1) })
+$found = @($files | Where-Object { $_ -match '(?i)heif|de265|x265|hevc' })
+Write-Host "HEIF/HEVC check: $($files.Count) files in the program folder checked for heif, de265, x265 or hevc: $($found.Count) found."
+if ($found.Count -gt 0) {
+    $found | ForEach-Object { Write-Host "  $_" }
+    throw 'The program folder holds HEIF or HEVC files. EF Image Tool must not ship them.'
+}
+
 if ($env:EF_SIGN_COMMAND) {
     Run cmd @('/c', ($env:EF_SIGN_COMMAND -replace '\$f', "`"$exe`""))
 }

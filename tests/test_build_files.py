@@ -29,3 +29,11 @@ def test_build_starts_the_app_through_the_launcher():
     spec = (ROOT / "build" / "efimagetool.spec").read_text(encoding="utf-8")
     assert "'launcher.py'" in spec
     assert (ROOT / "THIRD-PARTY-NOTICES.txt").exists()
+
+
+def test_no_heif_or_hevc_library_is_bundled():
+    """HEIC photos are decoded by Windows (C3): pillow-heif, with its libheif, libde265 and x265, stays out."""
+    for name in ("requirements.txt", "requirements-build.txt", "build/efimagetool.spec"):
+        text = (ROOT / name).read_text(encoding="utf-8").lower()
+        assert "pillow-heif" not in text and "pillow_heif" not in text, name
+    assert "heif" not in "".join(cv.ALLOWED_FORMATS).lower()

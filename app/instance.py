@@ -1,7 +1,7 @@
 """One window for EF Image Tool, however many copies Explorer starts.
 
 Uses only the standard library, so a second copy started from the right-click menu can pass its files
-to the first copy within a fraction of a second, before it loads Qt, numpy, rawpy or the HEIC codec.
+to the first copy within a fraction of a second, before it loads Qt, numpy or rawpy.
 
 How it stays safe:
 - On Windows the first copy creates the named pipe with FILE_FLAG_FIRST_PIPE_INSTANCE (Python's

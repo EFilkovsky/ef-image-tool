@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 import converter as cv
 import theme
+import winheic
 from logsetup import install_qt_message_handler, log_dir, setup_logging
 from version import APP_VERSION
 
@@ -230,6 +231,46 @@ class ConflictDialog(QDialog):
         self.accept()
 
 
+class HeicExtensionsDialog(QDialog):
+    """Asked once after a batch in which HEIC photos failed because Windows lacks its HEIF or HEVC extension.
+    Each Get button opens that add-on's Microsoft Store page and leaves the question open, so both can be
+    fetched; Cancel closes it."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle(APP_NAME)
+        self.setMinimumWidth(520)      # the sheet's dialog width
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(8)
+        title = QLabel("Install the HEIC extensions?")
+        title.setObjectName("DialogTitle")
+        lay.addWidget(title)
+        msg = QLabel("Windows needs HEIF Image Extensions and HEVC Video Extensions to open iPhone photos. "
+                     "Install them from the Microsoft Store, then convert these photos again.")
+        msg.setWordWrap(True)
+        msg.setObjectName("Soft")
+        lay.addWidget(msg)
+        row = QHBoxLayout()
+        row.setSpacing(9)
+        # One accent button, as the style sheet asks: HEIF first, since Windows reads the photo with it
+        for label, url, name in (("Get HEIF Image Extensions", winheic.HEIF_STORE_URL, "Primary"),
+                                 ("Get HEVC Video Extensions", winheic.HEVC_STORE_URL, "")):
+            b = QPushButton(label)
+            if name:
+                b.setObjectName(name)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u)))
+            row.addWidget(b)
+        cancel = QPushButton("Cancel")
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        row.addStretch(1)
+        lay.addSpacing(11)
+        lay.addLayout(row)
+
+
 class SettingsDialog(QDialog):
     """Look, text size and row spacing. A press changes the app at once; there is no Save button."""
 
@@ -327,6 +368,7 @@ class Worker(QObject):
         self._counts_lock = threading.Lock()
         self.done = self.skipped = self.errors = self.ok = 0
         self.first_dir = ""
+        self.missing_heic = 0          # pictures that failed because Windows lacks its HEIC extensions
 
     @staticmethod
     def _key(p) -> str:
@@ -414,10 +456,15 @@ class Worker(QObject):
                     if not self.first_dir:
                         self.first_dir = str(dest.parent)
         except Exception as e:  # noqa: BLE001 - one bad file fails its own row, never the batch
-            log.exception("Could not convert %s", src)
+            heic = isinstance(e, cv.MissingWindowsHeicCodecError)
+            if heic:
+                log.warning("Could not convert %s: %s", src, e)
+            else:
+                log.exception("Could not convert %s", src)
             self._emit(self.item_status, row, "Error", cv.friendly_error(e))
             with self._counts_lock:
                 self.errors += 1
+                self.missing_heic += heic
         finally:
             with self._counts_lock:
                 self.done += 1
@@ -1422,6 +1469,7 @@ class MainWindow(QMainWindow):
         self.worker.provide_answer(choice, apply_all)
 
     def _on_finished(self, ok, skipped, errors, cancelled, out_dir):
+        missing_heic = self.worker.missing_heic if self.worker is not None else 0
         self.thread.quit()
         self.thread.wait()
         self.thread = None
@@ -1439,8 +1487,12 @@ class MainWindow(QMainWindow):
             return
         if ok and not cancelled:
             self.show_message(f"Converted {plural(ok, 'picture')}.")
-        if errors:
-            tell(self, f"{plural(errors, 'picture')} could not be converted",
+        if missing_heic:
+            dlg = HeicExtensionsDialog(self)
+            dlg.exec()
+            dlg.deleteLater()
+        if errors > missing_heic:
+            tell(self, f"{plural(errors - missing_heic, 'picture')} could not be converted",
                  "Their rows say Error. Right-click one and choose Show error details...")
         if self.pending_paths:
             paths, self.pending_paths = self.pending_paths, []
@@ -1460,14 +1512,15 @@ class MainWindow(QMainWindow):
         box.setIconPixmap(self._logo_pixmap(self.cfg["theme"] == "light"))
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(f"{APP_NAME} {APP_VERSION}")
-        heif = "on" if cv.HEIF_OK else "off"
+        heic = winheic.status() or "checking whether they work on this PC"
         raw = "on" if cv.RAW_OK else "off"
         box.setInformativeText(
             "Convert and resize pictures in batches.\n"
             "By Eyal Filkovsky, photographer and filmmaker. eyalf.com\n\n"
             "Free to use. If it saves you time, donations are welcome: paypal.me/filkove\n\n"
-            f"HEIC support: {heif} · RAW support: {raw}\n"
-            "Built with Python, Qt (PySide6), Pillow, pillow-heif (libheif) and rawpy (LibRaw). "
+            f"HEIC: through Windows' HEIF and HEVC extensions, {heic}.\n"
+            f"RAW support: {raw}\n"
+            "Built with Python, Qt (PySide6), Pillow, rawpy (LibRaw) and PyWinRT. "
             "Fonts: Fraunces and Inter (SIL Open Font License).")
         logs = box.addButton("Open log folder", QMessageBox.ButtonRole.ActionRole)
         lic = box.addButton("Third-party licenses", QMessageBox.ButtonRole.ActionRole)
@@ -1530,19 +1583,33 @@ def selftest(args):
     if out.exists() and any(out.iterdir()):
         return 3   # never writes over anything
     out.mkdir(parents=True, exist_ok=True)
-    report = [f"HEIF_OK={cv.HEIF_OK} RAW_OK={cv.RAW_OK}"]
+    report = [f"HEIC through Windows: {winheic.check(Path(resource('assets/heic-check.heic')))}",
+              f"RAW_OK={cv.RAW_OK}"]
     bad = 0
+    if sys.platform == "win32":
+        ok, line = _selftest_windows_decoder(src)
+        bad += not ok
+        report.append(line)
     for f, root in cv.scan([src], True):
+        if f.suffix.lower() in winheic.HEIF_EXTS and sys.platform != "win32":
+            report.append(f"SKIP {f.name}: HEIC photos are decoded by Windows, and this is not Windows")
+            continue
         for fmt in cv.OUTPUT_FORMATS:
             s = cv.Settings(out_format=fmt, resize_mode="long_edge", long_edge=640,
                             output_mode="folder", output_folder=str(out))
             try:
                 dest = cv.planned_destination(f, root, s)
                 dest = dest.with_name(f"{f.suffix[1:]}_{dest.name}")
-                w, h, note = cv.convert_one(f, dest, s)
+                try:
+                    w, h, note = cv.convert_one(f, dest, s)
+                except cv.MissingWindowsHeicCodecError as e:
+                    report.append(f"SKIP {f.name} -> {fmt}: {e}")   # expected where Windows lacks the add-ons
+                    continue
                 with Image.open(dest) as o:
                     flat_out = o.convert("L").getextrema()
                 if flat_out[0] == flat_out[1]:
+                    if f.suffix.lower() in winheic.HEIF_EXTS:   # the HEIC sample is a gradient, never flat
+                        raise ValueError(f"output is one flat color {flat_out[0]}")
                     with Image.open(f) as i:
                         flat_in = i.convert("L").getextrema()
                     if flat_in[0] != flat_in[1]:
@@ -1555,12 +1622,29 @@ def selftest(args):
     return 1 if bad else 0
 
 
+def _selftest_windows_decoder(src: Path):
+    """Windows' own decoder, through the same loader HEIC photos use, must turn rotated-6.jpg (stored on its
+    side, with EXIF orientation 6 and a red corner at the stored top left) upright. Proves the PyWinRT
+    bindings are packaged and work. Returns (passed, report line)."""
+    sample = src / "rotated-6.jpg"
+    if not sample.exists():
+        return False, "FAIL Windows decoder: rotated-6.jpg is missing from the samples"
+    try:
+        im = winheic.load_heic_via_windows(sample).convert("RGB")
+        w, h = im.size
+        right, left = im.getpixel((w - 4, 3)), im.getpixel((3, 3))
+        upright = (w, h) == (240, 320) and right[0] > 180 and right[1] < 90 and left[0] < 180
+        line = f"Windows decoder: rotated-6.jpg -> {w}x{h}, top right {right}, top left {left}"
+        return upright, ("OK   " if upright else "FAIL ") + line
+    except Exception as e:  # noqa: BLE001 - every failure is listed in the report
+        return False, f"FAIL Windows decoder: {e!r}"
+
+
 def main(paths=None, primary=None):
     """Show the window. paths: files from the command line. primary: the single-instance listener
     from launcher.py (None when the app runs without hand-off)."""
     setup_logging(APP_NAME, APP_VERSION)
-    if not cv.HEIF_OK:
-        log.warning("HEIC support is off: %s", cv.HEIF_ERROR)
+    winheic.start_check(Path(resource("assets/heic-check.heic")))   # in the background; About... shows it
     if not cv.RAW_OK:
         log.warning("RAW support is off: %s", cv.RAW_ERROR)
     if sys.platform == "win32":

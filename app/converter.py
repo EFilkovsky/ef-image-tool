@@ -1,6 +1,7 @@
 """EF Image Tool - conversion engine (no GUI code here).
 
-Everything in this module is plain Python and Pillow, so it can be tested without Qt.
+Everything in this module is plain Python and Pillow, so it can be tested without Qt. HEIC and HEIF photos are
+decoded by Windows itself, through winheic.py.
 """
 from __future__ import annotations
 
@@ -16,12 +17,9 @@ from pathlib import Path
 
 from PIL import Image, ImageCms, ImageOps, ImageSequence, UnidentifiedImageError
 
-try:
-    import pillow_heif
-    pillow_heif.register_heif_opener()
-    HEIF_OK, HEIF_ERROR = True, ""
-except Exception as exc:  # noqa: BLE001 - optional codec; the app logs HEIF_ERROR
-    HEIF_OK, HEIF_ERROR = False, repr(exc)
+import winheic  # HEIC and HEIF photos are decoded by Windows' own HEIF and HEVC extensions
+from errors import ConvertError
+from winheic import MissingWindowsHeicCodecError
 
 try:
     import rawpy
@@ -40,8 +38,9 @@ WEBP_MAX_SIDE = 16383                    # WebP cannot be wider or taller than t
 
 # Only these Pillow decoders ever see the user's files. Anything else is refused even when it has a
 # picture extension: an EPS file renamed to .jpg would otherwise be handed to Ghostscript.
-# (Multi-picture JPEGs, "MPO", are opened by the JPEG decoder.)
-ALLOWED_FORMATS = ("JPEG", "PNG", "BMP", "DIB", "GIF", "WEBP", "TIFF", "ICO", "HEIF", "AVIF")
+# (Multi-picture JPEGs, "MPO", are opened by the JPEG decoder. HEIC and HEIF go to Windows, see winheic.py;
+# AVIF stays with Pillow, which reads it by itself.)
+ALLOWED_FORMATS = ("JPEG", "PNG", "BMP", "DIB", "GIF", "WEBP", "TIFF", "ICO", "AVIF")
 
 RAW_EXTS = {
     ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".dng",
@@ -78,10 +77,6 @@ OUTPUT_MODES = ("folder", "beside")
 CONFLICT_MODES = ("ask", "rename", "skip", "overwrite")
 LIMITS = {"quality": (1, 100), "percent": (1, 1000), "width": (1, 65000),
           "height": (1, 65000), "long_edge": (1, 65000)}
-
-
-class ConvertError(Exception):
-    """An error whose message is a plain sentence that can be shown to the person as it is."""
 
 
 @dataclass
@@ -214,6 +209,8 @@ def scan(paths, include_subfolders=True, exclude=None):
 def probe_size(path: str | Path):
     """Return the upright (w, h) of a picture quickly, or None if it cannot be read."""
     path = Path(path)
+    if path.suffix.lower() in winheic.HEIF_EXTS:
+        return winheic.probe_size(path)
     try:
         if path.suffix.lower() in RAW_EXTS:
             if not RAW_OK:
@@ -344,6 +341,16 @@ def _load(path: Path, s: Settings) -> Loaded:
             with Image.open(path, formats=("TIFF",)) as tif:
                 exif = _clean_exif(tif.getexif(), s.keep_location)
         return Loaded([im], exif=exif)
+
+    if ext in winheic.HEIF_EXTS:
+        # Windows hands back the picture upright and in sRGB, so it is not turned or converted again here.
+        pic = winheic.load_heic_via_windows(path)
+        exif = None
+        try:
+            exif = _clean_exif(pic.getexif(), s.keep_location)
+        except Exception:  # noqa: BLE001 - photo details are optional
+            log.info("Photo details of %s could not be read", path.name)
+        return Loaded([pic], exif=exif, icc=_SRGB_ICC)
 
     with Image.open(path, formats=ALLOWED_FORMATS) as im:
         try:
@@ -616,6 +623,8 @@ def convert_one(src: Path, dest: Path, s: Settings):
 
 def friendly_error(exc: BaseException) -> str:
     """One plain sentence for the row, instead of a Python error name."""
+    if isinstance(exc, MissingWindowsHeicCodecError):
+        return str(exc)   # names the Microsoft Store add-on Windows is missing; the window offers to get it
     if isinstance(exc, ConvertError):
         return str(exc)
     if isinstance(exc, Image.DecompressionBombError):
