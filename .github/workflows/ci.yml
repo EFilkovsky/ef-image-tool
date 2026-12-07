@@ -1,0 +1,36 @@
+# On every push: run the checks and build the Windows installer and portable zip on a clean Windows machine.
+# The results (installer, zip, self-test report) are on the run's page under Artifacts.
+name: Check and build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Check, build, self-test and package
+        shell: pwsh
+        run: .\build\build_windows.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: ef-image-tool-${{ github.sha }}
+          path: |
+            build/dist/*.exe
+            build/dist/*.zip
+            build/selftest-out/selftest.txt
+          if-no-files-found: warn
