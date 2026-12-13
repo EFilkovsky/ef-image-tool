@@ -65,3 +65,7 @@ The app works offline. Its only connection is the update check: once a day (or f
 
 - The right-click menu works for up to 100 selected files (a Windows limit). For more, use Send to > EF Image Tool, drag the files onto the window, or right-click their folder.
 - To protect the computer's memory, pictures over 600 megapixels are refused and the app never makes a picture over 300 megapixels.
+
+## Credit
+
+If you share this app or build on its code, please give visible credit to Eyal Filkovsky and EF Tools. This is a request, not a condition of the license.
