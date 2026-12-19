@@ -19,7 +19,9 @@ WINRT = sorted({d.metadata['Name'] for d in md.distributions() if d.metadata['Na
 for dist in ('pillow', 'rawpy', 'numpy', 'pyinstaller', 'PySide6_Essentials', 'shiboken6', 'typing_extensions',
              *WINRT):
     for f in md.distribution(dist).files or ():
-        if '.dist-info' in str(f) and any(k in f.name.lower() for k in ('licen', 'copying', 'notice')):
+        # Qt's commercial-license notices are left out: the app uses Qt under the LGPL, so they are not copied.
+        name = f.name.lower()
+        if '.dist-info' in str(f) and 'commercial' not in name and any(k in name for k in ('licen', 'copying', 'notice')):
             datas.append((str(f.locate()), os.path.join('licenses', dist)))
 binaries = collect_dynamic_libs('rawpy')
 # PyWinRT ships its own PyInstaller hook; these lines say the same in case it is not found. Each namespace is

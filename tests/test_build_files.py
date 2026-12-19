@@ -37,3 +37,44 @@ def test_no_heif_or_hevc_library_is_bundled():
         text = (ROOT / name).read_text(encoding="utf-8").lower()
         assert "pillow-heif" not in text and "pillow_heif" not in text, name
     assert "heif" not in "".join(cv.ALLOWED_FORMATS).lower()
+
+
+def test_install_mode_asks_just_me_or_everyone_with_everyone_first():
+    """DEC-106: the installer asks Just me or Everyone, and an update keeps the first install's mode."""
+    iss = (ROOT / "build" / "installer.iss").read_text(encoding="utf-8")
+    assert re.search(r"^PrivilegesRequired=admin$", iss, re.MULTILINE)
+    assert re.search(r"^PrivilegesRequiredOverridesAllowed=commandline dialog$", iss, re.MULTILINE)
+    assert re.search(r"^UsePreviousPrivileges=yes$", iss, re.MULTILINE)
+    assert not re.search(r"^PrivilegesRequired=lowest$", iss, re.MULTILINE)
+    assert "PrivilegesRequiredOverridesAllowed=lowest" not in iss
+
+
+def test_explorer_options_start_unticked_and_the_desktop_shortcut_starts_ticked():
+    """Piece 8, section 8: the right-click menu and Send to start unticked; the desktop shortcut starts ticked."""
+    lines = (ROOT / "build" / "installer.iss").read_text(encoding="utf-8").splitlines()
+    tasks = {}
+    for line in lines:
+        m = re.match(r'Name: "(desktopicon|contextmenu|sendto)";', line)
+        if m:
+            tasks[m.group(1)] = line
+    assert set(tasks) == {"desktopicon", "contextmenu", "sendto"}
+    assert "Flags: unchecked" in tasks["contextmenu"]
+    assert "Flags: unchecked" in tasks["sendto"]
+    assert "unchecked" not in tasks["desktopicon"]
+    assert "UsePreviousTasks=yes" in lines
+
+
+def test_update_removes_the_old_donate_shortcut_for_both_install_modes():
+    """DEC-138, DEC-139: version 1.0.3 made a Donate shortcut. An update deletes it from {group}, the installer's own
+    Start menu folder in both install modes, and deletes nothing else besides the program folder's _internal."""
+    lines = (ROOT / "build" / "installer.iss").read_text(encoding="utf-8").splitlines()
+    assert "[InstallDelete]" in lines
+    start = lines.index("[InstallDelete]")
+    end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("["))
+    entries = [line for line in lines[start + 1:end] if line.startswith("Type:")]
+    assert entries == [
+        'Type: filesandordirs; Name: "{app}\\_internal"',
+        'Type: files; Name: "{group}\\Donate*.url"',
+    ]
+    iss = "\n".join(lines)
+    assert "{userprograms}" not in iss and "{commonprograms}" not in iss

@@ -254,6 +254,14 @@ def stylesheet(assets_dir: str, look: str, text_size: str = "normal", spacing: s
     QLabel#DialogTitle {{ font-family: "{FONT_DISPLAY}", Georgia; font-size: {q(20)}; font-weight: 600; }}
     QLabel#SectionLabel {{ color: {c['text-mute']}; font-size: {q(12)}; font-weight: 600; }}
     QLabel#Link {{ color: {c['text-soft']}; font-size: {q(13)}; }}
+    QLabel#DialogText {{ color: {c['text-soft']}; font-size: {q(13)}; }}
+    QLabel#CardName {{ font-family: "{FONT_DISPLAY}", Georgia; font-size: {q(16)}; font-weight: 600; }}
+    QLabel#Handle {{ font-size: {q(13)}; }}
+    QFrame#DonateBox {{ background: {c['panel']}; border: 1px solid {c['line']}; border-radius: {q(10)}; }}
+    QFrame#QrTile {{ background: #ece8e1; border-radius: {q(7)}; }}
+    QPushButton#TextLink {{ background: transparent; border: none; color: {c['text-soft']}; font-size: {q(13)};
+                  font-weight: 400; padding: 0; }}
+    QPushButton#TextLink:focus {{ border: 2px solid {c['accent-text']}; }}
     QLabel#Empty {{ color: {c['text-mute']}; padding: {q(30)}; }}
     QLabel#Message {{ background: {c['panel']}; border: 1px solid {c['accent']}; border-radius: {q(8)};
                   padding: {q(9)} {q(16)}; font-size: {q(13)}; color: {c['text']}; }}

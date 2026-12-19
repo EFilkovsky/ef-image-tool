@@ -44,17 +44,21 @@ Get-Content 'build\selftest-out\selftest.txt' -ErrorAction SilentlyContinue | Fo
 if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode)). See build\selftest-out\selftest.txt" }
 
 $version = (& python -c "import sys; sys.path.insert(0, 'app'); from version import APP_VERSION; print(APP_VERSION)").Trim()
-# The build is for the machine type of the Python that runs it: x64 (AMD64) or Windows on ARM (ARM64).
-$arm = (& python -c "import platform; print(platform.machine())").Trim() -eq 'ARM64'
-$suffix = if ($arm) { '-arm64' } else { '' }
-Compress-Archive -Path 'build\dist\EF Image Tool' -DestinationPath "build\dist\EF-Image-Tool-$version-portable$suffix.zip" -Force
+# One build, 64-bit (x64). Windows on ARM runs it through emulation, so there is no separate ARM64 build.
+$zip = 'build\dist\EF-Image-Tool-' + $version + '-portable.zip'
+Compress-Archive -Path 'build\dist\EF Image Tool' -DestinationPath $zip -Force
 
-$iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+# Inno Setup 6 installs per user, so the compiler can sit in the user's own folder. That copy is checked first,
+# then the machine-wide one.
+$iscc = @(
+    (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+    (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) { throw 'Inno Setup 6 was not found in your user folder or in Program Files (x86). Install it, then run this again.' }
 $isccArgs = @("/DAppVersion=$version")
-if ($arm) { $isccArgs += @('/DARM64') }
 if ($env:EF_SIGN_COMMAND) { $isccArgs += @('/DSIGN', "/Sefsign=$($env:EF_SIGN_COMMAND)") }
 Run $iscc ($isccArgs + @('build\installer.iss'))
-Write-Host "Done: build\dist\EF-Image-Tool-Setup-$version$suffix.exe and build\dist\EF-Image-Tool-$version-portable$suffix.zip"
+Write-Host "Done: build\dist\EF-Image-Tool-Setup-$version.exe and $zip"
 # Sizes and checksums in the log, for the download page and for anyone who wants to check a download
 $installed = (Get-ChildItem -Path 'build\dist\EF Image Tool' -Recurse -File | Measure-Object -Property Length -Sum).Sum
 Write-Host ("Program folder: {0:N0} bytes ({1:N0} MB)" -f $installed, ($installed / 1MB))

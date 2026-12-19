@@ -16,6 +16,7 @@ import shutil
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -29,8 +30,10 @@ from PySide6.QtWidgets import (
 )
 
 import converter as cv
+import donate
 import history
 import notify
+import scrub
 import session
 import theme
 import updates
@@ -42,7 +45,6 @@ log = logging.getLogger("ef")
 
 APP_NAME = "EF Image Tool"
 APP_TAGLINE = "Convert and resize pictures"   # one line under the name, as the style sheet asks
-DONATE_URL = "https://paypal.me/filkove"
 SITE_URL = "https://www.eyalf.com/"
 HELP_URL = "https://www.eyalf.com/efimagetool.html"
 CONTACT_URL = "https://www.eyalf.com/#contact"
@@ -432,7 +434,7 @@ class ReportDialog(QDialog):
         lay.addWidget(title)
         msg = QLabel("Tell Eyal what happened through the contact form on eyalf.com. Copy the details below and "
                      "paste them into your message: they help find the cause. They hold the app and Windows "
-                     "versions and the names of pictures that failed, and no pictures.")
+                     "versions and counts of errors. No file names, folder paths or user names are in them.")
         msg.setObjectName("Soft")
         msg.setWordWrap(True)
         lay.addWidget(msg)
@@ -850,7 +852,7 @@ class MainWindow(QMainWindow):
         for text, slot, tip in (("Settings...", self._open_settings, "Look, text size, row spacing, animations "
                                  "and updates (Ctrl+,)"),
                                 ("About...", self._about, None),
-                                ("Donate", self._donate, DONATE_URL)):
+                                ("Donate", self._donate, "Ways to give")):
             b = QPushButton(text)
             b.clicked.connect(slot)
             if tip:
@@ -1207,7 +1209,7 @@ class MainWindow(QMainWindow):
         fh.addStretch(1)
         self.donate_link = QLabel()
         self.donate_link.setObjectName("Link")
-        self.donate_link.setOpenExternalLinks(True)
+        self.donate_link.linkActivated.connect(lambda _href: self._donate())   # the link opens the Donate page
         fh.addWidget(self.donate_link)
         v.addWidget(foot)
 
@@ -1289,7 +1291,7 @@ class MainWindow(QMainWindow):
         A["logs"] = self._act(h, "Open &log folder", self.open_log_folder)
         A["licenses"] = self._act(h, "&Third-party licenses", self._open_licenses)
         h.addSeparator()
-        A["donate"] = self._act(h, "&Donate", self._donate, tip=DONATE_URL)
+        A["donate"] = self._act(h, "&Donate", self._donate, tip="Ways to give")
         A["about"] = self._act(h, "&About EF Image Tool", self._about)
         for m in (f, e, w, self.presets_menu, h, self.recent_menu):
             m.setToolTipsVisible(True)
@@ -1554,7 +1556,7 @@ class MainWindow(QMainWindow):
         self.logo.setPixmap(self._logo_pixmap(look == "light"))
         link = (f'<a href="{{}}" style="color:{c["text-soft"]}; text-decoration:underline">{{}}</a>')
         self.site_link.setText(link.format(SITE_URL, "eyalf.com") + " · Photographer and filmmaker")
-        self.donate_link.setText("Enjoying the app? " + link.format(DONATE_URL, "Donate on PayPal"))
+        self.donate_link.setText("Enjoying the app? " + link.format("donate", "Donate"))
         self._update_head()
         pad_v, pad_h, gap = theme.card_spacing(ASSETS, spacing)
         for f in self.findChildren(QFrame, "Card"):
@@ -2475,7 +2477,7 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------------- misc
     def _donate(self):
-        QDesktopServices.openUrl(QUrl(DONATE_URL))
+        donate.open_page(self, ASSETS)
 
     def open_log_folder(self):
         folder = log_dir(APP_NAME)
@@ -2491,7 +2493,9 @@ class MainWindow(QMainWindow):
         dlg.deleteLater()
 
     def diagnostics(self) -> str:
-        """What Help > Report a problem offers to copy: versions, settings and the pictures that failed."""
+        """What Help > Report a problem offers to copy: versions, settings, and counts and kinds of errors.
+        Never a picture's name, a folder path or the Windows user name (DEC-107, DEC-079): scrub.py removes
+        them from the text, and the names of this list are passed to it."""
         failed = [i for i in self.items if i["status"] == "Error"]
         system = (f"Windows {platform.release()} (build {platform.version()}), {platform.machine()}"
                   if sys.platform == "win32" else platform.platform())
@@ -2502,9 +2506,23 @@ class MainWindow(QMainWindow):
                  f"Pictures in the list: {len(self.items):,}, {plural(len(failed), 'error')}",
                  "Log folder: %LOCALAPPDATA%\\EF Image Tool\\logs"]
         if failed:
-            lines.append("Pictures that could not be converted (the last 10):")
-            lines += [f"  {i['disp']}: {i['detail']}" for i in failed[-10:]]
-        return "\n".join(lines)
+            by_type = Counter(i["kind"] for i in failed)
+            lines.append("Errors by file type: " + ", ".join(f"{k} {n:,}" for k, n in by_type.most_common()))
+            by_kind = Counter(i["detail"] for i in failed)
+            lines.append("Error kinds, with counts (the most common 10):")
+            lines += [f"  {n:,} x {text}" for text, n in by_kind.most_common(10)]
+        return scrub.scrub("\n".join(lines), names=self._report_names())
+
+    def _report_names(self) -> list[str]:
+        """Every picture name and folder name in the list, so the report can remove each one."""
+        names = set()
+        for i in self.items:
+            p = Path(i["path"])
+            names.update({p.name, p.parent.name, i["disp"]})
+            if i.get("output"):
+                out = Path(i["output"])
+                names.update({out.name, out.parent.name})
+        return [n for n in names if len(n) >= 3]
 
     def _report(self):
         dlg = ReportDialog(self)
@@ -2523,7 +2541,9 @@ class MainWindow(QMainWindow):
         box.setInformativeText(
             "Convert and resize pictures in batches.\n"
             "By Eyal Filkovsky, photographer and filmmaker. eyalf.com\n\n"
-            "Free to use. If it saves you time, donations are welcome: paypal.me/filkove\n\n"
+            "Free to use. If it saves you time, you can donate from the Donate button.\n"
+            "If you share this app or build on its code, please give visible credit to Eyal Filkovsky and "
+            "EF Tools. This is a request, not a condition of the license.\n\n"
             f"HEIC: through Windows' HEIF and HEVC extensions, {heic}.\n"
             f"RAW support: {raw}\n"
             "Built with Python, Qt (PySide6), Pillow, rawpy (LibRaw) and PyWinRT. "

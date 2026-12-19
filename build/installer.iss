@@ -2,13 +2,15 @@
 ; build\build_windows.ps1 compiles it and passes /DAppVersion=<the version in app\version.py>.
 #define AppName "EF Image Tool"
 #ifndef AppVersion
-  #define AppVersion "1.0.3"
+  #define AppVersion "1.0.4"
 #endif
 #define AppExe "EF Image Tool.exe"
 #define Verb "EFImageTool"
 #define AppUserModelID "Filkovsky.EFImageTool"
 
 [Setup]
+; A later install keeps the boxes the person picked before (the Explorer options, the desktop shortcut)
+UsePreviousTasks=yes
 AppId={{6B0F3A52-8E1D-4C4B-9E7A-EF1A6E7700C1}
 AppName={#AppName}
 AppVersion={#AppVersion}
@@ -16,25 +18,23 @@ AppVerName={#AppName} {#AppVersion}
 AppPublisher=Eyal Filkovsky
 AppPublisherURL=https://www.eyalf.com/
 AppSupportURL=https://www.eyalf.com/
-AppComments=Convert and resize pictures. Donations: https://paypal.me/filkove
+AppComments=Convert and resize pictures.
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+; Install mode (DEC-106). The installer asks "Just me" or "Everyone on this PC", with Everyone picked first.
+; Just me goes in the user's own folder. Everyone goes in Program Files, and Windows asks for approval for an Everyone install and for an update of one.
+; An update keeps the mode of the first install (UsePreviousPrivileges), so an update never switches it.
+; A silent install from a script can still pass /CURRENTUSER to choose Just me.
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline dialog
+UsePreviousPrivileges=yes
 ; Qt 6 needs Windows 10 version 1809 or later
 MinVersion=10.0.17763
-#ifdef ARM64
-; the Windows on ARM build (build_windows.ps1 passes /DARM64 when Python is ARM64)
-ArchitecturesAllowed=arm64
-ArchitecturesInstallIn64BitMode=arm64
-OutputBaseFilename=EF-Image-Tool-Setup-{#AppVersion}-arm64
-#else
-; the x64 build also installs on Windows on ARM, which runs it through emulation
+; The 64-bit build only. Windows on ARM runs it through emulation, so it installs there too.
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputBaseFilename=EF-Image-Tool-Setup-{#AppVersion}
-#endif
 OutputDir=dist
 SetupIconFile=..\app\assets\app.ico
 UninstallDisplayIcon={app}\{#AppExe}
@@ -60,20 +60,24 @@ SignedUninstaller=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
+; The desktop shortcut starts ticked. The two Explorer options start unticked (Piece 8, section 8).
+; Moving them to the Ready page waits for 1.1.0.
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
-Name: "contextmenu"; Description: "Add ""Convert with EF Image Tool"" to the right-click menu for pictures and folders"; GroupDescription: "Windows Explorer:"
-Name: "sendto"; Description: "Add EF Image Tool to the Send to menu (use it for more than 100 pictures at once)"; GroupDescription: "Windows Explorer:"
+Name: "contextmenu"; Description: "Add ""Convert with EF Image Tool"" to the right-click menu for pictures and folders"; GroupDescription: "Windows Explorer:"; Flags: unchecked
+Name: "sendto"; Description: "Add EF Image Tool to the Send to menu (use it for more than 100 pictures at once)"; GroupDescription: "Windows Explorer:"; Flags: unchecked
 
 [InstallDelete]
 ; A new version replaces the program folder completely, so no file of an older version is left behind
 Type: filesandordirs; Name: "{app}\_internal"
+; Version 1.0.3 made a Donate shortcut in the Start menu. An update removes it (DEC-138, DEC-139).
+; {group} is this installer's own Start menu folder, for a Just me or an Everyone install.
+Type: files; Name: "{group}\Donate*.url"
 
 [Files]
 Source: "dist\EF Image Tool\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "{#AppUserModelID}"
-Name: "{group}\Donate (PayPal)"; Filename: "https://paypal.me/filkove"
 Name: "{group}\eyalf.com"; Filename: "https://www.eyalf.com/"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon; AppUserModelID: "{#AppUserModelID}"
@@ -140,7 +144,6 @@ Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\{#Verb}"; Flags:
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
-Filename: "https://paypal.me/filkove"; Description: "Support the developer (opens PayPal)"; Flags: shellexec nowait postinstall skipifsilent unchecked
 
 [Code]
 // Uninstall: ask whether to delete the settings, presets and logs too. The answer defaults to No.

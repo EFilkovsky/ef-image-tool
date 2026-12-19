@@ -301,6 +301,20 @@ def test_dialogs_build(win):
     r.deleteLater()
 
 
+def test_report_never_carries_picture_or_folder_names(app, win, tmp_path):
+    """DEC-107 item 1: the report has counts and kinds of errors only, never a picture or folder name."""
+    folder = tmp_path / "Fotografías de la playa en Bryansk 2026 - ñandú, niños y mar"
+    add(app, win, pictures(folder, "niño-día junto al río (copia) 2026.jpg"))
+    shown = win.items[0]["disp"]
+    win.items[0].update(status="Error",
+                        detail=f"could not open C:\\Users\\Zoë Testová\\Pictures\\{folder.name}\\{shown}")
+    text = win.diagnostics()
+    assert "Errors by file type: JPG 1" in text and "Error kinds, with counts" in text
+    assert "  1 x could not open <path removed>" in text
+    for secret in ("Bryansk", "ñandú", "niño-día", "playa", "Fotografías", "copia"):
+        assert secret not in text, secret
+
+
 def test_text_size_follows_windows_until_picked(monkeypatch):
     monkeypatch.setattr(main.theme, "system_text_size", lambda: "large")
     assert (main.clean_config({})["text_size"], main.clean_config({})["text_size_auto"]) == ("large", True)
@@ -361,9 +375,8 @@ def test_update_check_reads_githubs_answer():
                                    {"name": "EF-Image-Tool-Setup-1.0.4.exe", "browser_download_url":
                                     "https://github.com/EFilkovsky/ef-image-tool/releases/download/v1.0.4/"
                                     "EF-Image-Tool-Setup-1.0.4.exe"}]})
-    rel = updates.latest("1.0.3", opener=opener, arm=False)
+    rel = updates.latest("1.0.3", opener=opener)
     assert rel.version == "1.0.4" and rel.installer.endswith("EF-Image-Tool-Setup-1.0.4.exe")
-    assert updates.latest("1.0.3", opener=opener, arm=True).installer.endswith("Setup-1.0.4.exe")   # x64 fallback
     assert seen == {"ua": "EF-Image-Tool/1.0.3", "url": updates.LATEST_API}
     with pytest.raises(ValueError):
         updates.latest("1.0.3", opener=lambda req, timeout: _Answer({"message": "Not Found"}))
